@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -62,6 +63,31 @@ function makeApi(initialAccounts: AccountView[] = [account]) {
     openExternal: vi.fn().mockResolvedValue(undefined),
   };
   return { api, listeners };
+}
+
+function makeApiWithDeferredNewMailListener() {
+  const { api } = makeApi();
+  const handlers = new Set<(event: NewMailEvent) => void>();
+  const resolveSubscriptions: Array<() => void> = [];
+  const unlisten = vi.fn();
+
+  api.listenNewMail = vi.fn((handler) => {
+    handlers.add(handler);
+    return new Promise<() => void>((resolve) => {
+      resolveSubscriptions.push(() => resolve(() => {
+        handlers.delete(handler);
+        unlisten();
+      }));
+    });
+  });
+
+  return {
+    api,
+    activeNewMailListeners: () => handlers.size,
+    emitNewMail: (event: NewMailEvent) => handlers.forEach((handler) => handler(event)),
+    resolveSubscriptions: () => resolveSubscriptions.splice(0).forEach((resolve) => resolve()),
+    unlisten,
+  };
 }
 
 describe("App", () => {
@@ -196,6 +222,32 @@ describe("App", () => {
     });
 
     await waitFor(() => expect(notify).toHaveBeenCalledWith(expect.objectContaining({ accountId: "account-1" })));
+  });
+
+  it("does not retain a stale asynchronous mail listener after a StrictMode remount", async () => {
+    const { api, activeNewMailListeners, emitNewMail, resolveSubscriptions, unlisten } = makeApiWithDeferredNewMailListener();
+    const notify = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <StrictMode>
+        <App api={api} notify={notify} />
+      </StrictMode>,
+    );
+
+    await waitFor(() => expect(api.listenNewMail).toHaveBeenCalledTimes(2));
+    await act(async () => resolveSubscriptions());
+
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    expect(activeNewMailListeners()).toBe(1);
+
+    emitNewMail({
+      accountId: "account-1",
+      count: 1,
+      title: "QQ 邮箱有新邮件",
+      body: "来自 Alice：会议提醒",
+    });
+
+    await waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
   });
 
   it("shows a useful error when the operating system denies notification permission", async () => {

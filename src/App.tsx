@@ -65,21 +65,36 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
+    const registerListener = (registration: Promise<() => void>) => {
+      void registration
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+            return;
+          }
+          unlisteners.push(unlisten);
+        })
+        .catch((reason) => {
+          if (!disposed) {
+            setError(reason instanceof Error ? reason.message : "无法订阅应用事件");
+          }
+        });
+    };
 
     void refreshAccounts();
-    void api.listenNewMail((event) => {
+    registerListener(api.listenNewMail((event) => {
       void notify(event).catch((reason) => {
         if (!disposed) {
           setError(reason instanceof Error ? reason.message : "无法显示系统通知");
         }
       });
-    }).then((unlisten) => unlisteners.push(unlisten));
-    void api.listenAccountStatus((event) => {
+    }));
+    registerListener(api.listenAccountStatus((event) => {
       if (!disposed) setAccounts((current) => mergeStatus(current, event));
-    }).then((unlisten) => unlisteners.push(unlisten));
-    void api.listenAccountsChanged(() => {
+    }));
+    registerListener(api.listenAccountsChanged(() => {
       if (!disposed) void refreshAccounts();
-    }).then((unlisten) => unlisteners.push(unlisten));
+    }));
 
     return () => {
       disposed = true;
