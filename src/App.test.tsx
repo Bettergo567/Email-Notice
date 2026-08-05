@@ -91,6 +91,37 @@ describe("App", () => {
     expect(screen.getByRole("button", { name: "恢复提醒" })).toBeInTheDocument();
   });
 
+  it("uses an in-app confirmation dialog before removing an account", async () => {
+    const user = userEvent.setup();
+    const { api } = makeApi();
+    render(<App api={api} notify={vi.fn().mockResolvedValue(undefined)} />);
+
+    await screen.findByText("notice@qq.com");
+    await user.click(screen.getByRole("button", { name: "移除" }));
+
+    expect(screen.getByRole("alertdialog", { name: "移除邮箱？" })).toHaveTextContent("notice@qq.com");
+    expect(api.removeAccount).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "移除邮箱" }));
+
+    await waitFor(() => expect(api.removeAccount).toHaveBeenCalledWith("account-1"));
+    expect(screen.queryByText("notice@qq.com")).not.toBeInTheDocument();
+  });
+
+  it("keeps the account and shows the deletion error when removal fails", async () => {
+    const user = userEvent.setup();
+    const { api } = makeApi();
+    vi.mocked(api.removeAccount).mockRejectedValue(new Error("凭证不可用：钥匙串拒绝删除"));
+    render(<App api={api} notify={vi.fn().mockResolvedValue(undefined)} />);
+
+    await screen.findByText("notice@qq.com");
+    await user.click(screen.getByRole("button", { name: "移除" }));
+    await user.click(screen.getByRole("button", { name: "移除邮箱" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("钥匙串拒绝删除");
+    expect(screen.getByText("notice@qq.com")).toBeInTheDocument();
+  });
+
   it("adds a QQ account using an authorization code without exposing it in the UI", async () => {
     const user = userEvent.setup();
     const { api } = makeApi([]);

@@ -45,6 +45,9 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
   const [error, setError] = useState<string>();
   const [isAddOpen, setAddOpen] = useState(false);
   const [pausedUntil, setPausedUntil] = useState<number>();
+  const [accountPendingRemoval, setAccountPendingRemoval] = useState<AccountView>();
+  const [removing, setRemoving] = useState(false);
+  const [removalError, setRemovalError] = useState<string>();
 
   const refreshAccounts = useCallback(async () => {
     try {
@@ -107,13 +110,23 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
     }
   }
 
-  async function removeAccount(account: AccountView) {
-    if (!window.confirm("移除 " + account.email + "？本机保存的授权凭证和同步状态将被删除。")) return;
+  function requestRemoveAccount(account: AccountView) {
+    setRemovalError(undefined);
+    setAccountPendingRemoval(account);
+  }
+
+  async function removeAccount() {
+    const account = accountPendingRemoval;
+    if (!account || removing) return;
+    setRemoving(true);
     try {
       await api.removeAccount(account.id);
       setAccounts((current) => current.filter((item) => item.id !== account.id));
+      setAccountPendingRemoval(undefined);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "无法移除账户");
+      setRemovalError(reason instanceof Error ? reason.message : "无法移除账户");
+    } finally {
+      setRemoving(false);
     }
   }
 
@@ -192,14 +205,48 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
                 <span>{account.enabled ? "已启用" : "已停用"}</span>
               </label>
               <button className="text-button" type="button" onClick={() => void api.openExternal(providerWebmail(account.provider))}>打开网页邮箱</button>
-              <button className="text-button danger" type="button" onClick={() => void removeAccount(account)}>移除</button>
+              <button className="text-button danger" type="button" onClick={() => requestRemoveAccount(account)}>移除</button>
             </div>
           </article>
         ))}
       </section>
 
       {isAddOpen ? <AddAccountDialog api={api} onClose={() => setAddOpen(false)} onAdded={refreshAccounts} /> : null}
+      {accountPendingRemoval ? (
+        <RemoveAccountDialog
+          account={accountPendingRemoval}
+          busy={removing}
+          error={removalError}
+          onCancel={() => setAccountPendingRemoval(undefined)}
+          onConfirm={() => void removeAccount()}
+        />
+      ) : null}
     </main>
+  );
+}
+
+type RemoveAccountDialogProps = {
+  account: AccountView;
+  busy: boolean;
+  error?: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+};
+
+function RemoveAccountDialog({ account, busy, error, onCancel, onConfirm }: RemoveAccountDialogProps) {
+  return (
+    <div className="dialog-backdrop" role="presentation">
+      <section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="remove-account-title">
+        <p className="eyebrow">REMOVE ACCOUNT</p>
+        <h2 id="remove-account-title">移除邮箱？</h2>
+        <p className="help-text">将移除 {account.email}，并删除本机保存的授权凭证和同步状态。此操作不会删除邮箱中的邮件。</p>
+        {error ? <p className="alert" role="alert">{error}</p> : null}
+        <div className="dialog-actions">
+          <button className="secondary" type="button" onClick={onCancel} disabled={busy}>取消</button>
+          <button className="danger-button" type="button" onClick={onConfirm} disabled={busy}>{busy ? "正在移除…" : "移除邮箱"}</button>
+        </div>
+      </section>
+    </div>
   );
 }
 

@@ -365,6 +365,31 @@ mod tests {
     }
 
     #[test]
+    fn remove_account_deletes_its_credential_and_local_state() {
+        let store = Arc::new(SqliteStore::in_memory().unwrap());
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let service =
+            AccountService::new(store.clone(), credentials.clone(), Arc::new(NoopEventSink));
+        let view = service
+            .add_password_account(
+                Provider::QqMail,
+                "remove-me@qq.com".into(),
+                "authorization-code".into(),
+                PreviewMode::CountOnly,
+            )
+            .unwrap();
+        let account = store.get_account(view.id).unwrap();
+
+        service.remove_account(view.id).unwrap();
+
+        assert!(matches!(
+            store.get_account(view.id),
+            Err(AppError::AccountNotFound)
+        ));
+        assert!(credentials.get(&account.credential_ref).is_err());
+    }
+
+    #[test]
     fn pause_state_is_persisted_and_can_be_resumed() {
         let store = Arc::new(SqliteStore::in_memory().unwrap());
         let service = AccountService::new(

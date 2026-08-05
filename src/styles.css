@@ -19,9 +19,10 @@ h1 { font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -0.045em; margin-bottom:
 h2 { font-size: 1.08rem; margin-bottom: 4px; overflow-wrap: anywhere; }
 .subtitle { color: #5b6680; margin-bottom: 0; max-width: 560px; }
 .header-actions, .dialog-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-.primary, .secondary, .text-button, .icon-button { border-radius: 10px; border: 1px solid transparent; font-weight: 700; }
+.primary, .secondary, .danger-button, .text-button, .icon-button { border-radius: 10px; border: 1px solid transparent; font-weight: 700; }
 .primary { background: #275df5; color: white; padding: 10px 15px; box-shadow: 0 6px 18px rgb(39 93 245 / 25%); }
 .secondary { background: white; color: #27334f; border-color: #d9dfeb; padding: 10px 15px; }
+.danger-button { background: #ba263a; color: white; padding: 10px 15px; box-shadow: 0 6px 18px rgb(186 38 58 / 22%); }
 .text-button { background: transparent; color: #275df5; padding: 5px 0; text-align: left; }
 .text-button.danger { color: #ba263a; }
 .icon-button { background: transparent; color: #41506d; font-size: 1.8rem; line-height: 1; padding: 2px 6px; }
