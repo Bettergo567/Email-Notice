@@ -31,7 +31,9 @@ tauri-build = { version = "2.5", features = [] }
 [dependencies]
 base64 = "0.22"
 imap = { version = "2.4.1", default-features = false }
-keyring = { version = "3.6", optional = true }
+# keyring v3 has no default native backend. Enable the platform stores explicitly;
+# otherwise macOS and Windows silently fall back to its non-persistent mock store.
+keyring = { version = "3.6", optional = true, features = ["apple-native", "windows-native"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rustls-connector = { version = "0.22", default-features = false, features = ["native-certs", "rustls--ring"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
