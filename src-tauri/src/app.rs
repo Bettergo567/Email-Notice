@@ -13,7 +13,7 @@ use crate::credentials::KeyringCredentialStore;
 use crate::domain::{
     AccountStatusEvent, AccountView, GmailOAuthFinishedEvent, NewMailEvent, PreviewMode, Provider,
 };
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::oauth::{begin_google_oauth, GmailOAuthStart};
 use crate::providers::ImapMailboxClient;
 use crate::service::{AccountService, EventSink};
@@ -33,7 +33,7 @@ struct TauriEventSink {
 }
 
 impl TauriEventSink {
-    fn emit<T: serde::Serialize>(&self, topic: &str, payload: T) {
+    fn emit<T: serde::Serialize + Clone>(&self, topic: &str, payload: T) {
         let _ = self.app.emit(topic, payload);
     }
 }
