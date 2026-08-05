@@ -1,0 +1,50 @@
+[package]
+name = "email-notice"
+version = "0.1.0"
+description = "Local-first cross-platform mail notification desktop application"
+authors = ["Email Notice"]
+edition = "2021"
+rust-version = "1.85"
+
+[lib]
+name = "email_notice"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "email-notice"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = [
+  "dep:keyring",
+  "dep:tauri",
+  "dep:tauri-plugin-autostart",
+  "dep:tauri-plugin-notification",
+  "dep:tauri-plugin-opener",
+]
+
+[build-dependencies]
+tauri-build = { version = "2.5", features = [] }
+
+[dependencies]
+base64 = "0.22"
+imap = { version = "2.4.1", default-features = false }
+keyring = { version = "3.6", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rustls-connector = { version = "0.22", default-features = false, features = ["native-certs", "rustls--ring"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2.11", features = ["tray-icon"], optional = true }
+tauri-plugin-autostart = { version = "2.5", optional = true }
+tauri-plugin-notification = { version = "2.3", optional = true }
+tauri-plugin-opener = { version = "2.5", optional = true }
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"

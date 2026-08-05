@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Email Notice">
+  <rect width="512" height="512" rx="112" fill="#172033"/>
+  <rect x="64" y="64" width="384" height="384" rx="88" fill="#243354"/>
+  <path d="M120 170c0-22.1 17.9-40 40-40h192c22.1 0 40 17.9 40 40v172c0 22.1-17.9 40-40 40H160c-22.1 0-40-17.9-40-40V170Z" fill="#F7F9FC"/>
+  <path d="m135 166 121 94 121-94" fill="none" stroke="#5873B7" stroke-linecap="round" stroke-linejoin="round" stroke-width="24"/>
+  <path d="m136 363 89-90m151 90-89-90" fill="none" stroke="#5873B7" stroke-linecap="round" stroke-width="24"/>
+  <circle cx="376" cy="150" r="54" fill="#EF6B5A" stroke="#172033" stroke-width="16"/>
+  <path d="M376 121v37m0 25h.1" fill="none" stroke="#fff" stroke-linecap="round" stroke-width="16"/>
+</svg>

@@ -1,0 +1,337 @@
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::form_urlencoded;
+use uuid::Uuid;
+
+use crate::domain::{unix_timestamp, PreviewMode};
+use crate::error::{AppError, AppResult};
+
+const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const GMAIL_PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GoogleTokens {
+    pub client_id: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: i64,
+}
+
+impl GoogleTokens {
+    pub fn access_token_is_valid(&self) -> bool {
+        self.expires_at > unix_timestamp() + 60
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GmailOAuthStart {
+    pub flow_id: Uuid,
+    pub authorization_url: String,
+}
+
+pub struct PendingGoogleOAuth {
+    pub flow_id: Uuid,
+    pub preview_mode: PreviewMode,
+    listener: TcpListener,
+    client_id: String,
+    state: String,
+    code_verifier: String,
+    redirect_uri: String,
+}
+
+pub fn begin_google_oauth(
+    client_id: String,
+    preview_mode: PreviewMode,
+) -> AppResult<(GmailOAuthStart, PendingGoogleOAuth)> {
+    let client_id = client_id.trim().to_string();
+    if client_id.is_empty() || !client_id.ends_with(".apps.googleusercontent.com") {
+        return Err(AppError::Validation(
+            "请输入有效的 Google OAuth Desktop Client ID".into(),
+        ));
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| AppError::OAuth(format!("无法创建本地 OAuth 回调端口：{error}")))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| AppError::OAuth(format!("无法配置 OAuth 回调端口：{error}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| AppError::OAuth(error.to_string()))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
+    let state = random_token();
+    let code_verifier = random_token() + &random_token();
+    let mut digest = Sha256::new();
+    digest.update(code_verifier.as_bytes());
+    let code_challenge = URL_SAFE_NO_PAD.encode(digest.finalize());
+    let authorization_url = form_urlencoded::Serializer::new(format!("{GOOGLE_AUTHORIZE_URL}?"))
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", "https://mail.google.com/ openid email")
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
+        .append_pair("code_challenge", &code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &state)
+        .finish();
+    let flow_id = Uuid::new_v4();
+    let start = GmailOAuthStart {
+        flow_id,
+        authorization_url,
+    };
+    let pending = PendingGoogleOAuth {
+        flow_id,
+        preview_mode,
+        listener,
+        client_id,
+        state,
+        code_verifier,
+        redirect_uri,
+    };
+    Ok((start, pending))
+}
+
+impl PendingGoogleOAuth {
+    pub fn await_tokens(&self, timeout: Duration) -> AppResult<GoogleTokens> {
+        let code = wait_for_callback(&self.listener, &self.state, timeout)?;
+        exchange_code(
+            &self.client_id,
+            &self.redirect_uri,
+            &self.code_verifier,
+            &code,
+        )
+    }
+
+    pub fn fetch_email(&self, tokens: &GoogleTokens) -> AppResult<String> {
+        fetch_gmail_email(&tokens.access_token)
+    }
+}
+
+pub fn refresh_access_token(tokens: &GoogleTokens) -> AppResult<GoogleTokens> {
+    let client = http_client()?;
+    let response: TokenResponse = client
+        .post(GOOGLE_TOKEN_URL)
+        .form(&[
+            ("client_id", tokens.client_id.as_str()),
+            ("refresh_token", tokens.refresh_token.as_str()),
+            ("grant_type", "refresh_token"),
+        ])
+        .send()
+        .map_err(|error| AppError::OAuth(format!("刷新 Google token 失败：{error}")))?
+        .error_for_status()
+        .map_err(|error| AppError::OAuth(format!("Google 拒绝刷新 token：{error}")))?
+        .json()
+        .map_err(|error| AppError::OAuth(format!("无法读取 Google token 响应：{error}")))?;
+    Ok(GoogleTokens {
+        client_id: tokens.client_id.clone(),
+        access_token: response.access_token,
+        refresh_token: response
+            .refresh_token
+            .unwrap_or_else(|| tokens.refresh_token.clone()),
+        expires_at: expiry(response.expires_in),
+    })
+}
+
+fn exchange_code(
+    client_id: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    code: &str,
+) -> AppResult<GoogleTokens> {
+    let client = http_client()?;
+    let response: TokenResponse = client
+        .post(GOOGLE_TOKEN_URL)
+        .form(&[
+            ("client_id", client_id),
+            ("code", code),
+            ("code_verifier", code_verifier),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .map_err(|error| AppError::OAuth(format!("交换 Google 授权码失败：{error}")))?
+        .error_for_status()
+        .map_err(|error| AppError::OAuth(format!("Google 拒绝授权：{error}")))?
+        .json()
+        .map_err(|error| AppError::OAuth(format!("无法读取 Google token 响应：{error}")))?;
+    let refresh_token = response.refresh_token.ok_or_else(|| {
+        AppError::OAuth("Google 未返回 refresh token；请在账户授权页面重新授予访问权限".into())
+    })?;
+    Ok(GoogleTokens {
+        client_id: client_id.to_string(),
+        access_token: response.access_token,
+        refresh_token,
+        expires_at: expiry(response.expires_in),
+    })
+}
+
+fn fetch_gmail_email(access_token: &str) -> AppResult<String> {
+    let client = http_client()?;
+    let profile: GmailProfile = client
+        .get(GMAIL_PROFILE_URL)
+        .bearer_auth(access_token)
+        .send()
+        .map_err(|error| AppError::OAuth(format!("无法读取 Gmail 账户资料：{error}")))?
+        .error_for_status()
+        .map_err(|error| AppError::OAuth(format!("Google 拒绝读取 Gmail 账户资料：{error}")))?
+        .json()
+        .map_err(|error| AppError::OAuth(format!("无法读取 Gmail 账户资料：{error}")))?;
+    validate_email(&profile.email_address)
+}
+
+fn wait_for_callback(
+    listener: &TcpListener,
+    expected_state: &str,
+    timeout: Duration,
+) -> AppResult<String> {
+    let started = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => return process_callback_stream(&mut stream, expected_state),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if started.elapsed() >= timeout {
+                    return Err(AppError::OAuth("等待浏览器授权超时，请重新开始".into()));
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            Err(error) => return Err(AppError::OAuth(format!("接收 OAuth 回调失败：{error}"))),
+        }
+    }
+}
+
+fn process_callback_stream(stream: &mut TcpStream, expected_state: &str) -> AppResult<String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| AppError::OAuth(error.to_string()))?;
+    let mut buffer = [0_u8; 8192];
+    let count = stream
+        .read(&mut buffer)
+        .map_err(|error| AppError::OAuth(format!("读取 OAuth 回调失败：{error}")))?;
+    let request = String::from_utf8_lossy(&buffer[..count]);
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| AppError::OAuth("OAuth 回调格式无效".into()))?;
+    let result = parse_callback_target(target, expected_state);
+    let response = if result.is_ok() {
+        "授权已完成。你可以关闭此页面并返回 Email Notice。"
+    } else {
+        "授权未完成。请返回 Email Notice 查看错误并重试。"
+    };
+    let body = format!("<html><meta charset=\"utf-8\"><body><p>{response}</p></body></html>");
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(http.as_bytes());
+    result
+}
+
+fn parse_callback_target(target: &str, expected_state: &str) -> AppResult<String> {
+    let query = target
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or_default();
+    let values =
+        form_urlencoded::parse(query.as_bytes()).collect::<std::collections::HashMap<_, _>>();
+    if let Some(error) = values.get("error") {
+        return Err(AppError::OAuth(format!("Google 授权被拒绝：{error}")));
+    }
+    let state = values
+        .get("state")
+        .ok_or_else(|| AppError::OAuth("OAuth 回调缺少 state".into()))?;
+    if state != expected_state {
+        return Err(AppError::OAuth("OAuth state 校验失败".into()));
+    }
+    values
+        .get("code")
+        .map(|code| code.to_string())
+        .ok_or_else(|| AppError::OAuth("OAuth 回调缺少授权码".into()))
+}
+
+fn random_token() -> String {
+    let mut value = String::new();
+    for _ in 0..3 {
+        value.push_str(&Uuid::new_v4().simple().to_string());
+    }
+    value
+}
+
+fn validate_email(value: &str) -> AppResult<String> {
+    let email = value.trim();
+    if email.is_empty() || !email.contains('@') || email.len() > 320 {
+        return Err(AppError::Validation("请输入有效的邮箱地址".into()));
+    }
+    Ok(email.to_string())
+}
+
+fn expiry(expires_in: Option<i64>) -> i64 {
+    unix_timestamp() + expires_in.unwrap_or(3600).max(60)
+}
+
+fn http_client() -> AppResult<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|error| AppError::OAuth(format!("无法创建网络客户端：{error}")))
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GmailProfile {
+    email_address: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_url_uses_pkce_loopback_and_no_client_secret() {
+        let (start, _) = begin_google_oauth(
+            "desktop-client.apps.googleusercontent.com".into(),
+            PreviewMode::CountOnly,
+        )
+        .unwrap();
+        assert!(start.authorization_url.starts_with(GOOGLE_AUTHORIZE_URL));
+        assert!(start
+            .authorization_url
+            .contains("code_challenge_method=S256"));
+        assert!(start
+            .authorization_url
+            .contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
+        assert!(!start.authorization_url.contains("client_secret"));
+    }
+
+    #[test]
+    fn callback_rejects_invalid_state() {
+        let error =
+            parse_callback_target("/oauth/callback?code=abc&state=wrong", "expected").unwrap_err();
+        assert!(error.to_string().contains("state"));
+    }
+
+    #[test]
+    fn callback_decodes_authorization_code() {
+        let code =
+            parse_callback_target("/oauth/callback?code=a%2Bb&state=expected", "expected").unwrap();
+        assert_eq!(code, "a+b");
+    }
+}
