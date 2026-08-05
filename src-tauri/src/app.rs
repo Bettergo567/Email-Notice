@@ -12,6 +12,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use crate::credentials::KeyringCredentialStore;
 use crate::domain::{
     AccountStatusEvent, AccountView, GmailOAuthFinishedEvent, NewMailEvent, PreviewMode, Provider,
+    Socks5Proxy,
 };
 use crate::error::AppResult;
 use crate::oauth::{begin_google_oauth, GmailOAuthStart};
@@ -83,7 +84,9 @@ fn accounts_begin_gmail_oauth(
     client_secret: String,
     preview_mode: PreviewMode,
 ) -> AppResult<GmailOAuthStart> {
-    let (start, pending) = begin_google_oauth(client_id, client_secret, preview_mode)?;
+    let socks5_proxy = state.service.gmail_socks5_proxy()?;
+    let (start, pending) =
+        begin_google_oauth(client_id, client_secret, preview_mode, socks5_proxy)?;
     let service = state.service.clone();
     let supervisor = state.supervisor.clone();
     std::thread::spawn(move || {
@@ -142,6 +145,21 @@ fn settings_get_pause_until(state: State<'_, AppState>) -> AppResult<Option<i64>
     state.service.pause_until()
 }
 
+#[tauri::command]
+fn settings_set_gmail_socks5_proxy(
+    state: State<'_, AppState>,
+    proxy: Option<Socks5Proxy>,
+) -> AppResult<()> {
+    state.service.set_gmail_socks5_proxy(proxy)?;
+    state.supervisor.restart_gmail_accounts();
+    Ok(())
+}
+
+#[tauri::command]
+fn settings_get_gmail_socks5_proxy(state: State<'_, AppState>) -> AppResult<Option<Socks5Proxy>> {
+    state.service.gmail_socks5_proxy()
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
@@ -160,6 +178,8 @@ pub fn run() {
             accounts_remove,
             settings_set_pause_until,
             settings_get_pause_until,
+            settings_set_gmail_socks5_proxy,
+            settings_get_gmail_socks5_proxy,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Email Notice 失败");

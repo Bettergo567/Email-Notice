@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::credentials::CredentialStore;
 use crate::domain::{
     unix_timestamp, Account, AccountStatus, AccountStatusEvent, AccountView,
-    GmailOAuthFinishedEvent, NewMailEvent, PreviewMode, Provider,
+    GmailOAuthFinishedEvent, NewMailEvent, PreviewMode, Provider, Socks5Proxy,
 };
 use crate::error::{AppError, AppResult};
 use crate::oauth::{refresh_access_token, GoogleTokens};
@@ -174,6 +174,24 @@ impl AccountService {
         Ok(self.pause_until()?.is_some())
     }
 
+    pub fn gmail_socks5_proxy(&self) -> AppResult<Option<Socks5Proxy>> {
+        self.store.get_gmail_socks5_proxy()
+    }
+
+    pub fn set_gmail_socks5_proxy(&self, proxy: Option<Socks5Proxy>) -> AppResult<()> {
+        self.store.set_gmail_socks5_proxy(proxy)?;
+        self.events.accounts_changed();
+        Ok(())
+    }
+
+    pub fn gmail_socks5_proxy_for(&self, account: &Account) -> AppResult<Option<Socks5Proxy>> {
+        if account.provider == Provider::Gmail {
+            self.gmail_socks5_proxy()
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn resolve_credential(&self, account: &Account) -> AppResult<MailCredential> {
         let secret = self.credentials.get(&account.credential_ref)?;
         if account.provider != Provider::Gmail {
@@ -184,7 +202,8 @@ impl AccountService {
         let tokens = if tokens.access_token_is_valid() {
             tokens
         } else {
-            let refreshed = refresh_access_token(&tokens)?;
+            let socks5_proxy = self.gmail_socks5_proxy_for(account)?;
+            let refreshed = refresh_access_token(&tokens, socks5_proxy.as_ref())?;
             let serialized = serde_json::to_string(&refreshed).map_err(|error| {
                 AppError::Credential(format!("无法保存刷新后的 Google token：{error}"))
             })?;
@@ -200,7 +219,13 @@ impl AccountService {
         credential: &MailCredential,
         client: &dyn MailboxClient,
     ) -> AppResult<SyncOutcome> {
-        let outcome = SyncProcessor::new(&self.store).synchronize(account, credential, client)?;
+        let socks5_proxy = self.gmail_socks5_proxy_for(account)?;
+        let outcome = SyncProcessor::new(&self.store).synchronize(
+            account,
+            credential,
+            client,
+            socks5_proxy.as_ref(),
+        )?;
         let _ = self
             .store
             .prune_notification_log(unix_timestamp() - 30 * 24 * 60 * 60);
@@ -423,5 +448,42 @@ mod tests {
             AccountStatus::Initializing
         );
         assert_eq!(service.list_views().unwrap()[0].id, account.id);
+    }
+
+    #[test]
+    fn gmail_socks5_proxy_is_never_returned_for_other_providers() {
+        let store = Arc::new(SqliteStore::in_memory().unwrap());
+        let service = AccountService::new(
+            store,
+            Arc::new(MemoryCredentialStore::default()),
+            Arc::new(NoopEventSink),
+        );
+        service
+            .set_gmail_socks5_proxy(Some(Socks5Proxy {
+                host: "127.0.0.1".into(),
+                port: 7890,
+            }))
+            .unwrap();
+
+        let gmail = Account {
+            id: Uuid::new_v4(),
+            provider: Provider::Gmail,
+            email: "notice@gmail.com".into(),
+            inbox_name: "INBOX".into(),
+            credential_ref: "test/gmail".into(),
+            enabled: true,
+            preview_mode: PreviewMode::CountOnly,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let qq = Account {
+            provider: Provider::QqMail,
+            email: "notice@qq.com".into(),
+            credential_ref: "test/qq".into(),
+            ..gmail.clone()
+        };
+
+        assert!(service.gmail_socks5_proxy_for(&gmail).unwrap().is_some());
+        assert_eq!(service.gmail_socks5_proxy_for(&qq).unwrap(), None);
     }
 }

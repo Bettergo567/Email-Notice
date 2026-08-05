@@ -8,6 +8,7 @@ import type {
   GmailOAuthFinishedEvent,
   PreviewMode,
   Provider,
+  Socks5Proxy,
 } from "./types";
 
 type AppProps = {
@@ -44,16 +45,23 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const [isAddOpen, setAddOpen] = useState(false);
+  const [isNetworkSettingsOpen, setNetworkSettingsOpen] = useState(false);
   const [pausedUntil, setPausedUntil] = useState<number>();
+  const [gmailSocks5Proxy, setGmailSocks5Proxy] = useState<Socks5Proxy>();
   const [accountPendingRemoval, setAccountPendingRemoval] = useState<AccountView>();
   const [removing, setRemoving] = useState(false);
   const [removalError, setRemovalError] = useState<string>();
 
   const refreshAccounts = useCallback(async () => {
     try {
-      const [next, pauseUntil] = await Promise.all([api.listAccounts(), api.getPauseUntil()]);
+      const [next, pauseUntil, socks5Proxy] = await Promise.all([
+        api.listAccounts(),
+        api.getPauseUntil(),
+        api.getGmailSocks5Proxy(),
+      ]);
       setAccounts(next);
       setPausedUntil(pauseUntil);
+      setGmailSocks5Proxy(socks5Proxy);
       setError(undefined);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法读取账户状态");
@@ -170,6 +178,7 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
           <p className="subtitle">{activeCount} 个账户正在监听；邮件正文和附件不会保存到本机数据库。</p>
         </div>
         <div className="header-actions">
+          <button className="secondary" type="button" onClick={() => setNetworkSettingsOpen(true)}>Gmail 网络设置</button>
           <button className="secondary" type="button" onClick={() => void togglePause()}>
             {pausedUntil && pausedUntil > Math.floor(Date.now() / 1_000) ? "恢复提醒" : "暂停 1 小时"}
           </button>
@@ -227,6 +236,14 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
       </section>
 
       {isAddOpen ? <AddAccountDialog api={api} onClose={() => setAddOpen(false)} onAdded={refreshAccounts} /> : null}
+      {isNetworkSettingsOpen ? (
+        <GmailNetworkSettingsDialog
+          api={api}
+          proxy={gmailSocks5Proxy}
+          onClose={() => setNetworkSettingsOpen(false)}
+          onSaved={refreshAccounts}
+        />
+      ) : null}
       {accountPendingRemoval ? (
         <RemoveAccountDialog
           account={accountPendingRemoval}
@@ -237,6 +254,104 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
         />
       ) : null}
     </main>
+  );
+}
+
+type GmailNetworkSettingsDialogProps = {
+  api: EmailNoticeApi;
+  proxy?: Socks5Proxy;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+};
+
+function GmailNetworkSettingsDialog({ api, proxy, onClose, onSaved }: GmailNetworkSettingsDialogProps) {
+  const [enabled, setEnabled] = useState(Boolean(proxy));
+  const [host, setHost] = useState(proxy?.host ?? "127.0.0.1");
+  const [port, setPort] = useState(proxy ? String(proxy.port) : "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    setError(undefined);
+    setBusy(true);
+    try {
+      let nextProxy: Socks5Proxy | undefined;
+      if (enabled) {
+        const normalizedHost = host.trim();
+        const parsedPort = Number(port);
+        if (!normalizedHost) throw new Error("请输入 SOCKS5 代理主机。");
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65_535) {
+          throw new Error("SOCKS5 代理端口必须在 1 到 65535 之间。");
+        }
+        nextProxy = { host: normalizedHost, port: parsedPort };
+      }
+      await api.setGmailSocks5Proxy(nextProxy);
+      await onSaved();
+      onClose();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "无法保存 Gmail 网络设置");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="dialog-backdrop" role="presentation">
+      <section className="dialog" role="dialog" aria-modal="true" aria-labelledby="gmail-network-settings-title">
+        <div className="dialog-heading">
+          <div>
+            <p className="eyebrow">GMAIL CONNECTION</p>
+            <h2 id="gmail-network-settings-title">Gmail 网络设置</h2>
+          </div>
+          <button className="icon-button" type="button" aria-label="关闭" onClick={onClose} disabled={busy}>×</button>
+        </div>
+        <form onSubmit={(event) => void submit(event)}>
+          <p className="help-text">启用后，只有 Gmail 的 IMAP 监听、token 刷新和账户资料读取会经过本地 SOCKS5 代理；QQ 邮箱与 iCloud Mail 始终保持直连。系统浏览器中的 Google 登录仍使用浏览器自己的代理设置。</p>
+          <label className="switch-label">
+            <input
+              aria-label="启用 Gmail SOCKS5 代理"
+              type="checkbox"
+              checked={enabled}
+              onChange={(event) => setEnabled(event.target.checked)}
+              disabled={busy}
+            />
+            <span>通过本地 SOCKS5 代理连接 Gmail</span>
+          </label>
+          <label>
+            代理主机
+            <input
+              aria-label="SOCKS5 代理主机"
+              value={host}
+              onChange={(event) => setHost(event.target.value)}
+              placeholder="127.0.0.1"
+              disabled={!enabled || busy}
+            />
+          </label>
+          <label>
+            代理端口
+            <input
+              aria-label="SOCKS5 代理端口"
+              type="number"
+              inputMode="numeric"
+              min="1"
+              max="65535"
+              value={port}
+              onChange={(event) => setPort(event.target.value)}
+              placeholder="7890"
+              disabled={!enabled || busy}
+            />
+          </label>
+          <p className="help-text">当前仅支持无需用户名和密码的本地 SOCKS5 服务，例如 <code>127.0.0.1:7890</code>。保存后会立即重连已启用的 Gmail 账户。</p>
+          {error ? <p className="alert" role="alert">{error}</p> : null}
+          <div className="dialog-actions">
+            <button className="secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
+            <button className="primary" type="submit" disabled={busy}>{busy ? "正在保存…" : "保存并重连 Gmail"}</button>
+          </div>
+        </form>
+      </section>
+    </div>
   );
 }
 

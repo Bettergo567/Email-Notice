@@ -46,6 +46,11 @@ export interface GmailOAuthFinishedEvent {
   error?: string;
 }
 
+export interface Socks5Proxy {
+  host: string;
+  port: number;
+}
+
 export interface EmailNoticeApi {
   listAccounts(): Promise<AccountView[]>;
   addPasswordAccount(input: {
@@ -60,6 +65,8 @@ export interface EmailNoticeApi {
   removeAccount(accountId: string): Promise<void>;
   getPauseUntil(): Promise<number | undefined>;
   pauseUntil(timestamp?: number): Promise<void>;
+  getGmailSocks5Proxy(): Promise<Socks5Proxy | undefined>;
+  setGmailSocks5Proxy(proxy?: Socks5Proxy): Promise<void>;
   listenNewMail(handler: (event: NewMailEvent) => void): Promise<() => void>;
   listenAccountStatus(handler: (event: AccountStatusEvent) => void): Promise<() => void>;
   listenAccountsChanged(handler: () => void): Promise<() => void>;

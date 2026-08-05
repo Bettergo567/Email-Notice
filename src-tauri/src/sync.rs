@@ -1,6 +1,6 @@
 use crate::domain::{
     unix_timestamp, Account, ConnectionMode, MailboxSnapshot, NewMailEvent, PreviewMode,
-    RemoteMessage, SyncState,
+    RemoteMessage, Socks5Proxy, SyncState,
 };
 use crate::error::AppResult;
 use crate::providers::{MailCredential, MailboxClient};
@@ -28,11 +28,13 @@ impl<'a> SyncProcessor<'a> {
         account: &Account,
         credential: &MailCredential,
         client: &dyn MailboxClient,
+        socks5_proxy: Option<&Socks5Proxy>,
     ) -> AppResult<SyncOutcome> {
         let previous = self.store.get_sync_state(account.id)?;
         let delta = client.fetch_delta(
             account,
             credential,
+            socks5_proxy,
             previous.as_ref().map(|state| state.last_seen_uid),
         )?;
         match previous {
@@ -164,7 +166,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::domain::{Account, PreviewMode, Provider};
+    use crate::domain::{Account, PreviewMode, Provider, Socks5Proxy};
     use crate::providers::{RemoteDelta, WaitResult};
     use crate::store::SqliteStore;
 
@@ -185,6 +187,7 @@ mod tests {
             &self,
             _: &Account,
             _: &MailCredential,
+            _: Option<&Socks5Proxy>,
             _: Option<u32>,
         ) -> AppResult<RemoteDelta> {
             Ok(self.responses.lock().unwrap().remove(0))
@@ -194,6 +197,7 @@ mod tests {
             &self,
             _: &Account,
             _: &MailCredential,
+            _: Option<&Socks5Proxy>,
             _: Duration,
         ) -> AppResult<WaitResult> {
             Ok(WaitResult::Changed)
@@ -245,6 +249,7 @@ mod tests {
                 &account,
                 &MailCredential::Password("credential".into()),
                 &client,
+                None,
             )
             .unwrap();
 
@@ -279,15 +284,15 @@ mod tests {
 
         assert_eq!(
             processor
-                .synchronize(&account, &credential, &client)
+                .synchronize(&account, &credential, &client, None)
                 .unwrap(),
             SyncOutcome::BaselineEstablished
         );
         let second = processor
-            .synchronize(&account, &credential, &client)
+            .synchronize(&account, &credential, &client, None)
             .unwrap();
         let third = processor
-            .synchronize(&account, &credential, &client)
+            .synchronize(&account, &credential, &client, None)
             .unwrap();
 
         match second {
@@ -321,10 +326,10 @@ mod tests {
         let credential = MailCredential::Password("credential".into());
 
         processor
-            .synchronize(&account, &credential, &client)
+            .synchronize(&account, &credential, &client, None)
             .unwrap();
         let result = processor
-            .synchronize(&account, &credential, &client)
+            .synchronize(&account, &credential, &client, None)
             .unwrap();
 
         assert_eq!(result, SyncOutcome::UidValidityReset);

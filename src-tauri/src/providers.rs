@@ -3,8 +3,9 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use rustls_connector::{RustlsConnector, TlsStream};
+use socks::{Socks5Stream, TargetAddr};
 
-use crate::domain::{Account, MailboxSnapshot, Provider, RemoteMessage};
+use crate::domain::{Account, MailboxSnapshot, Provider, RemoteMessage, Socks5Proxy};
 use crate::error::AppError;
 use crate::error::AppResult;
 
@@ -18,6 +19,7 @@ pub trait MailboxClient: Send + Sync {
         &self,
         account: &Account,
         credential: &MailCredential,
+        socks5_proxy: Option<&Socks5Proxy>,
         after_uid: Option<u32>,
     ) -> AppResult<RemoteDelta>;
 
@@ -25,6 +27,7 @@ pub trait MailboxClient: Send + Sync {
         &self,
         account: &Account,
         credential: &MailCredential,
+        socks5_proxy: Option<&Socks5Proxy>,
         timeout: Duration,
     ) -> AppResult<WaitResult>;
 }
@@ -52,9 +55,10 @@ impl MailboxClient for ImapMailboxClient {
         &self,
         account: &Account,
         credential: &MailCredential,
+        socks5_proxy: Option<&Socks5Proxy>,
         after_uid: Option<u32>,
     ) -> AppResult<RemoteDelta> {
-        let mut session = open_session(account, credential)?;
+        let mut session = open_session(account, credential, socks5_proxy)?;
         let mailbox = session.select(&account.inbox_name).map_err(mail_error)?;
         let snapshot = mailbox_snapshot(
             &mailbox,
@@ -96,9 +100,10 @@ impl MailboxClient for ImapMailboxClient {
         &self,
         account: &Account,
         credential: &MailCredential,
+        socks5_proxy: Option<&Socks5Proxy>,
         timeout: Duration,
     ) -> AppResult<WaitResult> {
-        let mut session = open_session(account, credential)?;
+        let mut session = open_session(account, credential, socks5_proxy)?;
         session.select(&account.inbox_name).map_err(mail_error)?;
         if !session.capabilities().map_err(mail_error)?.has_str("IDLE") {
             let _ = session.logout();
@@ -122,9 +127,13 @@ pub fn default_inbox(_: Provider) -> &'static str {
     "INBOX"
 }
 
-fn open_session(account: &Account, credential: &MailCredential) -> AppResult<ImapSession> {
+fn open_session(
+    account: &Account,
+    credential: &MailCredential,
+    socks5_proxy: Option<&Socks5Proxy>,
+) -> AppResult<ImapSession> {
     let config = imap_config(account.provider);
-    let tcp = TcpStream::connect((config.host, config.port)).map_err(mail_error)?;
+    let tcp = connect_tcp(&config, socks5_proxy)?;
     let tls = RustlsConnector::new_with_native_certs().map_err(mail_error)?;
     let stream = tls.connect(config.host, tcp).map_err(mail_error)?;
     let mut client = imap::Client::new(TimeoutTlsStream(stream));
@@ -142,6 +151,18 @@ fn open_session(account: &Account, credential: &MailCredential) -> AppResult<Ima
                 .authenticate("XOAUTH2", &authenticator)
                 .map_err(|(error, _)| mail_error(error))
         }
+    }
+}
+
+fn connect_tcp(config: &ImapConfig, socks5_proxy: Option<&Socks5Proxy>) -> AppResult<TcpStream> {
+    match socks5_proxy {
+        Some(proxy) => Socks5Stream::connect(
+            (proxy.host.as_str(), proxy.port),
+            TargetAddr::Domain(config.host.into(), config.port),
+        )
+        .map(Socks5Stream::into_inner)
+        .map_err(mail_error),
+        None => TcpStream::connect((config.host, config.port)).map_err(mail_error),
     }
 }
 
@@ -256,9 +277,15 @@ impl imap::extensions::idle::SetReadTimeout for TimeoutTlsStream {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use imap::Authenticator;
 
-    use super::{imap_config, parse_headers, Provider, XOAuth2};
+    use super::{
+        connect_tcp, imap_config, parse_headers, ImapConfig, Provider, Socks5Proxy, XOAuth2,
+    };
 
     #[test]
     fn parses_folded_from_and_subject_without_body() {
@@ -291,5 +318,47 @@ mod tests {
             auth.process(&[]),
             "user=notice@gmail.com\x01auth=Bearer access-token\x01\x01"
         );
+    }
+
+    #[test]
+    fn socks5_connection_forwards_the_gmail_hostname_to_the_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let proxy = Socks5Proxy {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0_u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).unwrap();
+
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [5, 1, 0, 3]);
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).unwrap();
+            let mut host = vec![0_u8; length[0] as usize];
+            stream.read_exact(&mut host).unwrap();
+            let mut port = [0_u8; 2];
+            stream.read_exact(&mut port).unwrap();
+            assert_eq!(host, b"imap.gmail.com");
+            assert_eq!(u16::from_be_bytes(port), 993);
+
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+
+        let stream = connect_tcp(
+            &ImapConfig {
+                host: "imap.gmail.com",
+                port: 993,
+            },
+            Some(&proxy),
+        )
+        .unwrap();
+        drop(stream);
+        server.join().unwrap();
     }
 }

@@ -34,12 +34,13 @@ imap = { version = "2.4.1", default-features = false }
 # keyring v3 has no default native backend. Enable the platform stores explicitly;
 # otherwise macOS and Windows silently fall back to its non-persistent mock store.
 keyring = { version = "3.6", optional = true, features = ["apple-native", "windows-native"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "socks"] }
 rustls-connector = { version = "0.22", default-features = false, features = ["native-certs", "rustls--ring"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+socks = "0.3"
 tauri = { version = "2.11", features = ["tray-icon"], optional = true }
 tauri-plugin-autostart = { version = "2.5", optional = true }
 tauri-plugin-notification = { version = "2.3", optional = true }

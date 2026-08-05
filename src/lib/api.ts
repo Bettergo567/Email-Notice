@@ -10,6 +10,7 @@ import type {
   NewMailEvent,
   PreviewMode,
   Provider,
+  Socks5Proxy,
 } from "../types";
 
 function mapAccount(value: AccountView): AccountView {
@@ -51,6 +52,13 @@ export const tauriApi: EmailNoticeApi = {
   },
   async pauseUntil(timestamp?: number) {
     await invoke("settings_set_pause_until", { timestamp: timestamp ?? null });
+  },
+  async getGmailSocks5Proxy() {
+    const proxy = await invoke<Socks5Proxy | null>("settings_get_gmail_socks5_proxy");
+    return proxy ?? undefined;
+  },
+  async setGmailSocks5Proxy(proxy?: Socks5Proxy) {
+    await invoke("settings_set_gmail_socks5_proxy", { proxy: proxy ?? null });
   },
   async listenNewMail(handler) {
     const unlisten = await listen<NewMailEvent>("new-mail-detected", (event) => handler(event.payload));

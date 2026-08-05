@@ -88,6 +88,19 @@ impl MonitorSupervisor {
             workers.clear();
         }
     }
+
+    pub fn restart_gmail_accounts(&self) {
+        let Ok(accounts) = self.service.list_accounts() else {
+            return;
+        };
+        for account in accounts
+            .into_iter()
+            .filter(|account| account.enabled && account.provider == Provider::Gmail)
+        {
+            self.stop(account.id);
+            self.ensure_running(account.id);
+        }
+    }
 }
 
 fn run_worker(
@@ -111,6 +124,18 @@ fn run_worker(
         service.set_status(account_id, AccountStatus::Reconnecting, None);
         let credential = match service.resolve_credential(&account) {
             Ok(credential) => credential,
+            Err(error)
+                if account.provider == Provider::Gmail && !needs_gmail_reauthorization(&error) =>
+            {
+                service.set_status(
+                    account_id,
+                    AccountStatus::Reconnecting,
+                    Some("无法通过当前网络刷新 Google token，正在重试".into()),
+                );
+                wait_or_stop(&stop, backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
             Err(_) => {
                 let status = if account.provider == Provider::Gmail {
                     AccountStatus::NeedsReauth
@@ -135,7 +160,14 @@ fn run_worker(
                     .map(|state| state.connection_mode);
                 let result = match mode {
                     Some(crate::domain::ConnectionMode::Idle) => {
-                        client.wait_for_change(&account, &credential, IDLE_WINDOW)
+                        service.gmail_socks5_proxy_for(&account).and_then(|proxy| {
+                            client.wait_for_change(
+                                &account,
+                                &credential,
+                                proxy.as_ref(),
+                                IDLE_WINDOW,
+                            )
+                        })
                     }
                     _ => {
                         wait_or_stop(&stop, POLL_INTERVAL);
@@ -190,6 +222,21 @@ fn is_authentication_failure(error: &AppError) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+fn needs_gmail_reauthorization(error: &AppError) -> bool {
+    match error {
+        AppError::Credential(_) => true,
+        AppError::OAuth(message) => [
+            "invalid_grant",
+            "invalid_client",
+            "invalid_request",
+            "unauthorized_client",
+        ]
+        .iter()
+        .any(|needle| message.to_ascii_lowercase().contains(needle)),
+        _ => false,
+    }
+}
+
 fn wait_or_stop(stop: &AtomicBool, duration: Duration) {
     let slice = Duration::from_millis(200);
     let mut waited = Duration::ZERO;
@@ -206,7 +253,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use super::{is_authentication_failure, wait_or_stop};
+    use super::{is_authentication_failure, needs_gmail_reauthorization, wait_or_stop};
     use crate::error::AppError;
 
     #[test]
@@ -224,6 +271,19 @@ mod tests {
         )));
         assert!(!is_authentication_failure(&AppError::Mail(
             "connection reset by peer".into()
+        )));
+    }
+
+    #[test]
+    fn distinguishes_gmail_token_network_failures_from_reauthorization_failures() {
+        assert!(needs_gmail_reauthorization(&AppError::Credential(
+            "钥匙串中没有 token".into()
+        )));
+        assert!(needs_gmail_reauthorization(&AppError::OAuth(
+            "Google 拒绝刷新 token（HTTP 400）：invalid_grant".into()
+        )));
+        assert!(!needs_gmail_reauthorization(&AppError::OAuth(
+            "刷新 Google token 失败：error sending request".into()
         )));
     }
 }

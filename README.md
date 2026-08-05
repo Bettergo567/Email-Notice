@@ -40,4 +40,12 @@ npm run tauri:build
 
 首次添加 Gmail 时，界面会要求输入 Google Cloud Console 中创建的 **Desktop OAuth Client ID** 和 **Client Secret**。两者都不是 Google 账户密码；Client Secret 仅随 OAuth token 保存到系统钥匙串，不写入 SQLite，也不应提交到 Git、日志或问题单。
 
+## Gmail 通过本地 SOCKS5 连接
+
+如果本机网络无法直接连接 `imap.gmail.com:993`，但你的代理软件提供本地 SOCKS5 端口，可在应用右上角打开“Gmail 网络设置”，启用代理并填写主机与端口（例如 `127.0.0.1` 和 `7890`）。保存后应用会立刻重连已启用的 Gmail 账户。
+
+- 该设置只影响 Gmail 的 IMAP 监听、OAuth token 刷新和 Gmail 资料读取；QQ 邮箱与 iCloud Mail 保持直连。
+- 当前仅支持不需要用户名和密码的 SOCKS5 端点；代理地址和端口保存在本机 SQLite 设置中，不属于 OAuth 凭证。
+- 浏览器里的 Google 登录仍由浏览器自己的网络/代理设置决定。
+
 真实账户验收步骤见 [docs/manual-acceptance.md](docs/manual-acceptance.md)。

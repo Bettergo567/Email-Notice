@@ -4,8 +4,12 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use uuid::Uuid;
 
-use crate::domain::{Account, ConnectionMode, PreviewMode, Provider, RemoteMessage, SyncState};
+use crate::domain::{
+    Account, ConnectionMode, PreviewMode, Provider, RemoteMessage, Socks5Proxy, SyncState,
+};
 use crate::error::{AppError, AppResult};
+
+const GMAIL_SOCKS5_PROXY_SETTING: &str = "gmail_socks5_proxy";
 
 pub struct SqliteStore {
     connection: Mutex<Connection>,
@@ -246,6 +250,56 @@ impl SqliteStore {
         })
     }
 
+    pub fn get_gmail_socks5_proxy(&self) -> AppResult<Option<Socks5Proxy>> {
+        self.with_connection(|connection| {
+            let value = connection
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [GMAIL_SOCKS5_PROXY_SETTING],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            value
+                .map(|raw| {
+                    serde_json::from_str::<Socks5Proxy>(&raw)
+                        .map_err(|_| AppError::Storage("Gmail SOCKS5 代理设置损坏".into()))?
+                        .normalized()
+                        .map_err(|_| AppError::Storage("Gmail SOCKS5 代理设置损坏".into()))
+                })
+                .transpose()
+        })
+    }
+
+    pub fn set_gmail_socks5_proxy(&self, proxy: Option<Socks5Proxy>) -> AppResult<()> {
+        let serialized = proxy
+            .map(Socks5Proxy::normalized)
+            .transpose()?
+            .map(|proxy| {
+                serde_json::to_string(&proxy).map_err(|error| {
+                    AppError::Storage(format!("无法保存 Gmail SOCKS5 代理设置：{error}"))
+                })
+            })
+            .transpose()?;
+        self.with_connection(|connection| {
+            match serialized.as_deref() {
+                Some(value) => {
+                    connection.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![GMAIL_SOCKS5_PROXY_SETTING, value],
+                    )?;
+                }
+                None => {
+                    connection.execute(
+                        "DELETE FROM settings WHERE key = ?1",
+                        [GMAIL_SOCKS5_PROXY_SETTING],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn prune_notification_log(&self, older_than: i64) -> AppResult<usize> {
         self.with_connection(|connection| {
             connection
@@ -351,7 +405,9 @@ fn reserve_notifications(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{unix_timestamp, Account, ConnectionMode, PreviewMode, Provider};
+    use crate::domain::{
+        unix_timestamp, Account, ConnectionMode, PreviewMode, Provider, Socks5Proxy,
+    };
 
     fn account() -> Account {
         Account {
@@ -427,5 +483,20 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.prune_notification_log(11).unwrap(), 1);
+    }
+
+    #[test]
+    fn gmail_socks5_proxy_is_persisted_and_can_be_cleared() {
+        let store = SqliteStore::in_memory().unwrap();
+        let proxy = Socks5Proxy {
+            host: "127.0.0.1".into(),
+            port: 7890,
+        };
+
+        store.set_gmail_socks5_proxy(Some(proxy.clone())).unwrap();
+        assert_eq!(store.get_gmail_socks5_proxy().unwrap(), Some(proxy));
+
+        store.set_gmail_socks5_proxy(None).unwrap();
+        assert_eq!(store.get_gmail_socks5_proxy().unwrap(), None);
     }
 }

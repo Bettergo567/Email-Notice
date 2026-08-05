@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 use uuid::Uuid;
 
-use crate::domain::{unix_timestamp, PreviewMode};
+use crate::domain::{unix_timestamp, PreviewMode, Socks5Proxy};
 use crate::error::{AppError, AppResult};
 
 const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -47,12 +47,14 @@ pub struct PendingGoogleOAuth {
     state: String,
     code_verifier: String,
     redirect_uri: String,
+    socks5_proxy: Option<Socks5Proxy>,
 }
 
 pub fn begin_google_oauth(
     client_id: String,
     client_secret: String,
     preview_mode: PreviewMode,
+    socks5_proxy: Option<Socks5Proxy>,
 ) -> AppResult<(GmailOAuthStart, PendingGoogleOAuth)> {
     let client_id = client_id.trim().to_string();
     if client_id.is_empty() || !client_id.ends_with(".apps.googleusercontent.com") {
@@ -110,6 +112,7 @@ pub fn begin_google_oauth(
         state,
         code_verifier,
         redirect_uri,
+        socks5_proxy,
     };
     Ok((start, pending))
 }
@@ -123,16 +126,20 @@ impl PendingGoogleOAuth {
             &self.redirect_uri,
             &self.code_verifier,
             &code,
+            self.socks5_proxy.as_ref(),
         )
     }
 
     pub fn fetch_email(&self, tokens: &GoogleTokens) -> AppResult<String> {
-        fetch_gmail_email(&tokens.access_token)
+        fetch_gmail_email(&tokens.access_token, self.socks5_proxy.as_ref())
     }
 }
 
-pub fn refresh_access_token(tokens: &GoogleTokens) -> AppResult<GoogleTokens> {
-    let client = http_client()?;
+pub fn refresh_access_token(
+    tokens: &GoogleTokens,
+    socks5_proxy: Option<&Socks5Proxy>,
+) -> AppResult<GoogleTokens> {
+    let client = http_client(socks5_proxy)?;
     let response = client
         .post(GOOGLE_TOKEN_URL)
         .form(&[
@@ -163,8 +170,9 @@ fn exchange_code(
     redirect_uri: &str,
     code_verifier: &str,
     code: &str,
+    socks5_proxy: Option<&Socks5Proxy>,
 ) -> AppResult<GoogleTokens> {
-    let client = http_client()?;
+    let client = http_client(socks5_proxy)?;
     let response = client
         .post(GOOGLE_TOKEN_URL)
         .form(&[
@@ -192,8 +200,8 @@ fn exchange_code(
     })
 }
 
-fn fetch_gmail_email(access_token: &str) -> AppResult<String> {
-    let client = http_client()?;
+fn fetch_gmail_email(access_token: &str, socks5_proxy: Option<&Socks5Proxy>) -> AppResult<String> {
+    let client = http_client(socks5_proxy)?;
     let response = client
         .get(GMAIL_PROFILE_URL)
         .bearer_auth(access_token)
@@ -297,9 +305,14 @@ fn expiry(expires_in: Option<i64>) -> i64 {
     unix_timestamp() + expires_in.unwrap_or(3600).max(60)
 }
 
-fn http_client() -> AppResult<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
+fn http_client(socks5_proxy: Option<&Socks5Proxy>) -> AppResult<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20));
+    if let Some(socks5_proxy) = socks5_proxy {
+        let proxy = reqwest::Proxy::all(socks5_proxy.socks5h_url())
+            .map_err(|error| AppError::OAuth(format!("无法配置 SOCKS5 代理：{error}")))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
         .build()
         .map_err(|error| AppError::OAuth(format!("无法创建网络客户端：{error}")))
 }
@@ -354,6 +367,10 @@ struct GmailProfile {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -363,6 +380,7 @@ mod tests {
             "desktop-client.apps.googleusercontent.com".into(),
             client_secret.into(),
             PreviewMode::CountOnly,
+            None,
         )
         .unwrap();
         assert!(start.authorization_url.starts_with(GOOGLE_AUTHORIZE_URL));
@@ -376,6 +394,64 @@ mod tests {
         assert!((43..=128).contains(&pending.code_verifier.len()));
         assert!(!start.authorization_url.contains(client_secret));
         assert_eq!(pending.client_secret, client_secret);
+    }
+
+    #[test]
+    fn oauth_client_accepts_a_socks5h_proxy() {
+        let proxy = Socks5Proxy {
+            host: "127.0.0.1".into(),
+            port: 7890,
+        };
+
+        assert_eq!(proxy.socks5h_url(), "socks5h://127.0.0.1:7890");
+        http_client(Some(&proxy)).unwrap();
+    }
+
+    #[test]
+    fn oauth_http_client_routes_requests_through_socks5h() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = Socks5Proxy {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0_u8; 2];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting[0], 5);
+            let mut methods = vec![0_u8; greeting[1] as usize];
+            stream.read_exact(&mut methods).unwrap();
+            assert!(methods.contains(&0));
+            stream.write_all(&[5, 0]).unwrap();
+
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [5, 1, 0, 3]);
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).unwrap();
+            let mut host = vec![0_u8; length[0] as usize];
+            stream.read_exact(&mut host).unwrap();
+            let mut port = [0_u8; 2];
+            stream.read_exact(&mut port).unwrap();
+            assert_eq!(host, b"gmail-proxy-test.invalid");
+            assert_eq!(u16::from_be_bytes(port), 80);
+            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+
+            let mut http_request = [0_u8; 4096];
+            let count = stream.read(&mut http_request).unwrap();
+            assert!(String::from_utf8_lossy(&http_request[..count]).starts_with("GET /health "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+
+        let response = http_client(Some(&proxy))
+            .unwrap()
+            .get("http://gmail-proxy-test.invalid/health")
+            .send()
+            .unwrap();
+        assert_eq!(response.text().unwrap(), "ok");
+        server.join().unwrap();
     }
 
     #[test]

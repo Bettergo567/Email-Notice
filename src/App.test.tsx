@@ -44,6 +44,8 @@ function makeApi(initialAccounts: AccountView[] = [account]) {
     removeAccount: vi.fn().mockResolvedValue(undefined),
     getPauseUntil: vi.fn().mockResolvedValue(undefined),
     pauseUntil: vi.fn().mockResolvedValue(undefined),
+    getGmailSocks5Proxy: vi.fn().mockResolvedValue(undefined),
+    setGmailSocks5Proxy: vi.fn().mockResolvedValue(undefined),
     listenNewMail: vi.fn().mockImplementation(async (handler) => {
       listeners.newMail = handler;
       return () => { listeners.newMail = undefined; };
@@ -115,6 +117,43 @@ describe("App", () => {
 
     await waitFor(() => expect(api.pauseUntil).toHaveBeenCalledWith(1_700_003_600));
     expect(screen.getByRole("button", { name: "恢复提醒" })).toBeInTheDocument();
+  });
+
+  it("saves a Gmail-only local SOCKS5 proxy and restarts Gmail monitoring", async () => {
+    const user = userEvent.setup();
+    const { api } = makeApi();
+    render(<App api={api} notify={vi.fn().mockResolvedValue(undefined)} />);
+
+    await screen.findByText("notice@qq.com");
+    await user.click(screen.getByRole("button", { name: "Gmail 网络设置" }));
+
+    expect(screen.getByRole("dialog", { name: "Gmail 网络设置" })).toHaveTextContent("QQ 邮箱与 iCloud Mail 始终保持直连");
+    await user.click(screen.getByRole("checkbox", { name: "启用 Gmail SOCKS5 代理" }));
+    await user.clear(screen.getByLabelText("SOCKS5 代理主机"));
+    await user.type(screen.getByLabelText("SOCKS5 代理主机"), "127.0.0.1");
+    await user.type(screen.getByLabelText("SOCKS5 代理端口"), "7890");
+    await user.click(screen.getByRole("button", { name: "保存并重连 Gmail" }));
+
+    await waitFor(() => expect(api.setGmailSocks5Proxy).toHaveBeenCalledWith({
+      host: "127.0.0.1",
+      port: 7890,
+    }));
+    expect(screen.queryByRole("dialog", { name: "Gmail 网络设置" })).not.toBeInTheDocument();
+  });
+
+  it("can disable the Gmail SOCKS5 proxy", async () => {
+    const user = userEvent.setup();
+    const { api } = makeApi();
+    vi.mocked(api.getGmailSocks5Proxy).mockResolvedValue({ host: "127.0.0.1", port: 7890 });
+    render(<App api={api} notify={vi.fn().mockResolvedValue(undefined)} />);
+
+    await screen.findByText("notice@qq.com");
+    await user.click(screen.getByRole("button", { name: "Gmail 网络设置" }));
+    expect(screen.getByRole("checkbox", { name: "启用 Gmail SOCKS5 代理" })).toBeChecked();
+    await user.click(screen.getByRole("checkbox", { name: "启用 Gmail SOCKS5 代理" }));
+    await user.click(screen.getByRole("button", { name: "保存并重连 Gmail" }));
+
+    await waitFor(() => expect(api.setGmailSocks5Proxy).toHaveBeenCalledWith(undefined));
   });
 
   it("uses an in-app confirmation dialog before removing an account", async () => {

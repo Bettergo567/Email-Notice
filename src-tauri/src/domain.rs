@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -36,6 +38,60 @@ impl TryFrom<&str> for Provider {
             )),
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Socks5Proxy {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Socks5Proxy {
+    pub fn normalized(self) -> Result<Self, crate::error::AppError> {
+        let host = self.host.trim().to_ascii_lowercase();
+        if !is_valid_proxy_host(&host) {
+            return Err(crate::error::AppError::Validation(
+                "SOCKS5 代理主机无效，请输入 IP 地址或主机名".into(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(crate::error::AppError::Validation(
+                "SOCKS5 代理端口必须在 1 到 65535 之间".into(),
+            ));
+        }
+        Ok(Self {
+            host,
+            port: self.port,
+        })
+    }
+
+    pub fn socks5h_url(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("socks5h://{host}:{}", self.port)
+    }
+}
+
+fn is_valid_proxy_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -203,4 +259,41 @@ pub fn unix_timestamp() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Socks5Proxy;
+
+    #[test]
+    fn socks5_proxy_normalizes_local_host_and_uses_remote_dns_url() {
+        let proxy = Socks5Proxy {
+            host: "  LOCALHOST  ".into(),
+            port: 7890,
+        }
+        .normalized()
+        .unwrap();
+
+        assert_eq!(proxy.host, "localhost");
+        assert_eq!(proxy.socks5h_url(), "socks5h://localhost:7890");
+    }
+
+    #[test]
+    fn socks5_proxy_rejects_invalid_host_and_port() {
+        let host_error = Socks5Proxy {
+            host: "http://127.0.0.1".into(),
+            port: 7890,
+        }
+        .normalized()
+        .unwrap_err();
+        assert!(host_error.to_string().contains("主机"));
+
+        let port_error = Socks5Proxy {
+            host: "127.0.0.1".into(),
+            port: 0,
+        }
+        .normalized()
+        .unwrap_err();
+        assert!(port_error.to_string().contains("端口"));
+    }
 }
