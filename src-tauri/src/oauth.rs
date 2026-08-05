@@ -16,9 +16,10 @@ const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GMAIL_PROFILE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/profile";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct GoogleTokens {
     pub client_id: String,
+    pub client_secret: String,
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at: i64,
@@ -42,6 +43,7 @@ pub struct PendingGoogleOAuth {
     pub preview_mode: PreviewMode,
     listener: TcpListener,
     client_id: String,
+    client_secret: String,
     state: String,
     code_verifier: String,
     redirect_uri: String,
@@ -49,12 +51,19 @@ pub struct PendingGoogleOAuth {
 
 pub fn begin_google_oauth(
     client_id: String,
+    client_secret: String,
     preview_mode: PreviewMode,
 ) -> AppResult<(GmailOAuthStart, PendingGoogleOAuth)> {
     let client_id = client_id.trim().to_string();
     if client_id.is_empty() || !client_id.ends_with(".apps.googleusercontent.com") {
         return Err(AppError::Validation(
             "请输入有效的 Google OAuth Desktop Client ID".into(),
+        ));
+    }
+    let client_secret = client_secret.trim().to_string();
+    if client_secret.is_empty() {
+        return Err(AppError::Validation(
+            "请输入 Google OAuth Client Secret".into(),
         ));
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -66,9 +75,13 @@ pub fn begin_google_oauth(
         .local_addr()
         .map_err(|error| AppError::OAuth(error.to_string()))?
         .port();
+    // Keep a dedicated callback path. The same URI is supplied to both Google
+    // authorization endpoints, and the local handler accepts only this flow.
     let redirect_uri = format!("http://127.0.0.1:{port}/oauth/callback");
     let state = random_token();
-    let code_verifier = random_token() + &random_token();
+    // `random_token` is 96 characters. PKCE permits 43..=128 characters, so
+    // concatenating two of them would produce an invalid 192-character verifier.
+    let code_verifier = random_token();
     let mut digest = Sha256::new();
     digest.update(code_verifier.as_bytes());
     let code_challenge = URL_SAFE_NO_PAD.encode(digest.finalize());
@@ -93,6 +106,7 @@ pub fn begin_google_oauth(
         preview_mode,
         listener,
         client_id,
+        client_secret,
         state,
         code_verifier,
         redirect_uri,
@@ -105,6 +119,7 @@ impl PendingGoogleOAuth {
         let code = wait_for_callback(&self.listener, &self.state, timeout)?;
         exchange_code(
             &self.client_id,
+            &self.client_secret,
             &self.redirect_uri,
             &self.code_verifier,
             &code,
@@ -118,21 +133,22 @@ impl PendingGoogleOAuth {
 
 pub fn refresh_access_token(tokens: &GoogleTokens) -> AppResult<GoogleTokens> {
     let client = http_client()?;
-    let response: TokenResponse = client
+    let response = client
         .post(GOOGLE_TOKEN_URL)
         .form(&[
             ("client_id", tokens.client_id.as_str()),
+            ("client_secret", tokens.client_secret.as_str()),
             ("refresh_token", tokens.refresh_token.as_str()),
             ("grant_type", "refresh_token"),
         ])
         .send()
-        .map_err(|error| AppError::OAuth(format!("刷新 Google token 失败：{error}")))?
-        .error_for_status()
-        .map_err(|error| AppError::OAuth(format!("Google 拒绝刷新 token：{error}")))?
+        .map_err(|error| AppError::OAuth(format!("刷新 Google token 失败：{error}")))?;
+    let response: TokenResponse = ensure_google_success(response, "Google 拒绝刷新 token")?
         .json()
         .map_err(|error| AppError::OAuth(format!("无法读取 Google token 响应：{error}")))?;
     Ok(GoogleTokens {
         client_id: tokens.client_id.clone(),
+        client_secret: tokens.client_secret.clone(),
         access_token: response.access_token,
         refresh_token: response
             .refresh_token
@@ -143,24 +159,25 @@ pub fn refresh_access_token(tokens: &GoogleTokens) -> AppResult<GoogleTokens> {
 
 fn exchange_code(
     client_id: &str,
+    client_secret: &str,
     redirect_uri: &str,
     code_verifier: &str,
     code: &str,
 ) -> AppResult<GoogleTokens> {
     let client = http_client()?;
-    let response: TokenResponse = client
+    let response = client
         .post(GOOGLE_TOKEN_URL)
         .form(&[
             ("client_id", client_id),
+            ("client_secret", client_secret),
             ("code", code),
             ("code_verifier", code_verifier),
             ("redirect_uri", redirect_uri),
             ("grant_type", "authorization_code"),
         ])
         .send()
-        .map_err(|error| AppError::OAuth(format!("交换 Google 授权码失败：{error}")))?
-        .error_for_status()
-        .map_err(|error| AppError::OAuth(format!("Google 拒绝授权：{error}")))?
+        .map_err(|error| AppError::OAuth(format!("交换 Google 授权码失败：{error}")))?;
+    let response: TokenResponse = ensure_google_success(response, "Google 拒绝授权")?
         .json()
         .map_err(|error| AppError::OAuth(format!("无法读取 Google token 响应：{error}")))?;
     let refresh_token = response.refresh_token.ok_or_else(|| {
@@ -168,6 +185,7 @@ fn exchange_code(
     })?;
     Ok(GoogleTokens {
         client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
         access_token: response.access_token,
         refresh_token,
         expires_at: expiry(response.expires_in),
@@ -176,13 +194,12 @@ fn exchange_code(
 
 fn fetch_gmail_email(access_token: &str) -> AppResult<String> {
     let client = http_client()?;
-    let profile: GmailProfile = client
+    let response = client
         .get(GMAIL_PROFILE_URL)
         .bearer_auth(access_token)
         .send()
-        .map_err(|error| AppError::OAuth(format!("无法读取 Gmail 账户资料：{error}")))?
-        .error_for_status()
-        .map_err(|error| AppError::OAuth(format!("Google 拒绝读取 Gmail 账户资料：{error}")))?
+        .map_err(|error| AppError::OAuth(format!("无法读取 Gmail 账户资料：{error}")))?;
+    let profile: GmailProfile = ensure_google_success(response, "Google 拒绝读取 Gmail 账户资料")?
         .json()
         .map_err(|error| AppError::OAuth(format!("无法读取 Gmail 账户资料：{error}")))?;
     validate_email(&profile.email_address)
@@ -287,11 +304,46 @@ fn http_client() -> AppResult<reqwest::blocking::Client> {
         .map_err(|error| AppError::OAuth(format!("无法创建网络客户端：{error}")))
 }
 
+fn ensure_google_success(
+    response: reqwest::blocking::Response,
+    action: &str,
+) -> AppResult<reqwest::blocking::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    let detail = serde_json::from_str::<GoogleErrorResponse>(&body)
+        .ok()
+        .and_then(|error| match (error.error, error.error_description) {
+            (Some(code), Some(description)) => Some(format!("{code}: {description}")),
+            (Some(code), None) => Some(code),
+            (None, Some(description)) => Some(description),
+            (None, None) => None,
+        })
+        .unwrap_or_else(|| body.chars().take(500).collect());
+    let detail = if detail.trim().is_empty() {
+        "Google 未返回错误详情".to_string()
+    } else {
+        detail
+    };
+    Err(AppError::OAuth(format!(
+        "{action}（HTTP {status}）：{detail}"
+    )))
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct GoogleErrorResponse {
+    error: Option<String>,
+    error_description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -305,9 +357,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oauth_url_uses_pkce_loopback_and_no_client_secret() {
-        let (start, _) = begin_google_oauth(
+    fn oauth_url_uses_pkce_loopback_and_does_not_expose_client_secret() {
+        let client_secret = "desktop-client-secret";
+        let (start, pending) = begin_google_oauth(
             "desktop-client.apps.googleusercontent.com".into(),
+            client_secret.into(),
             PreviewMode::CountOnly,
         )
         .unwrap();
@@ -318,7 +372,10 @@ mod tests {
         assert!(start
             .authorization_url
             .contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
-        assert!(!start.authorization_url.contains("client_secret"));
+        assert!(start.authorization_url.contains("oauth%2Fcallback"));
+        assert!((43..=128).contains(&pending.code_verifier.len()));
+        assert!(!start.authorization_url.contains(client_secret));
+        assert_eq!(pending.client_secret, client_secret);
     }
 
     #[test]

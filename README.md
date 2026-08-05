@@ -38,6 +38,6 @@ npm run tauri:build
 
 `test:all` 会运行前端交互测试、TypeScript/Vite 构建、Rust 格式与 Clippy 检查，以及 Rust 核心单元测试。Rust 核心测试刻意关闭桌面 feature，因此可以在没有 Linux 图形/系统钥匙串开发包的 CI 环境中验证同步逻辑；macOS 和 Windows 的完整桌面打包由 GitHub Actions 矩阵校验。
 
-首次添加 Gmail 时，界面会要求输入你在 Google Cloud Console 中创建的 **Desktop OAuth Client ID**。这是公开标识，不是 client secret；应用不会要求 Google 密码。
+首次添加 Gmail 时，界面会要求输入 Google Cloud Console 中创建的 **Desktop OAuth Client ID** 和 **Client Secret**。两者都不是 Google 账户密码；Client Secret 仅随 OAuth token 保存到系统钥匙串，不写入 SQLite，也不应提交到 Git、日志或问题单。
 
 真实账户验收步骤见 [docs/manual-acceptance.md](docs/manual-acceptance.md)。

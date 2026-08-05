@@ -54,7 +54,7 @@ export interface EmailNoticeApi {
     secret: string;
     previewMode: PreviewMode;
   }): Promise<AccountView>;
-  beginGmailOAuth(clientId: string, previewMode: PreviewMode): Promise<GmailOAuthStart>;
+  beginGmailOAuth(clientId: string, clientSecret: string, previewMode: PreviewMode): Promise<GmailOAuthStart>;
   setEnabled(accountId: string, enabled: boolean): Promise<AccountView>;
   updatePreview(accountId: string, previewMode: PreviewMode): Promise<AccountView>;
   removeAccount(accountId: string): Promise<void>;

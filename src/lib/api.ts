@@ -29,9 +29,10 @@ export const tauriApi: EmailNoticeApi = {
       previewMode: input.previewMode,
     });
   },
-  async beginGmailOAuth(clientId: string, previewMode: PreviewMode) {
+  async beginGmailOAuth(clientId: string, clientSecret: string, previewMode: PreviewMode) {
     return invoke<GmailOAuthStart>("accounts_begin_gmail_oauth", {
       clientId,
+      clientSecret,
       previewMode,
     });
   },

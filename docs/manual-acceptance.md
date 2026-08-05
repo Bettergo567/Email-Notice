@@ -4,7 +4,7 @@
 
 ## 前置准备
 
-1. Gmail：在 Google Cloud Console 创建 Desktop OAuth Client，OAuth 同意屏幕仅允许测试用户，记录 Client ID。
+1. Gmail：在 Google Cloud Console 创建 Desktop OAuth Client，OAuth 同意屏幕仅允许测试用户，记录 Client ID 与 Client Secret；两者不得写入仓库、日志或问题单。
 2. QQ 邮箱：网页端“设置 → 账户”中启用 IMAP/SMTP，并生成授权码。
 3. iCloud Mail：在 Apple Account 中生成 App 专用密码。
 4. 在 macOS 与 Windows 的通知设置中允许 Email Notice 发送通知，并暂时关闭系统免打扰模式。

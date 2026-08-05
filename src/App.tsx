@@ -214,6 +214,7 @@ function AddAccountDialog({ api, onClose, onAdded }: AddAccountDialogProps) {
   const [email, setEmail] = useState("");
   const [secret, setSecret] = useState("");
   const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
   const [previewMode, setPreviewMode] = useState<PreviewMode>("sender_and_subject");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -241,8 +242,10 @@ function AddAccountDialog({ api, onClose, onAdded }: AddAccountDialogProps) {
     setBusy(true);
     try {
       if (provider === "gmail") {
-        if (!clientId.trim()) throw new Error("请输入 Google OAuth Desktop Client ID。");
-        const flow = await api.beginGmailOAuth(clientId.trim(), previewMode);
+        if (!clientId.trim() || !clientSecret.trim()) {
+          throw new Error("请输入 Google OAuth Desktop Client ID 和 Client Secret。");
+        }
+        const flow = await api.beginGmailOAuth(clientId.trim(), clientSecret.trim(), previewMode);
         setOauthFlowId(flow.flowId);
         await api.openExternal(flow.authorizationUrl);
         return;
@@ -284,10 +287,14 @@ function AddAccountDialog({ api, onClose, onAdded }: AddAccountDialogProps) {
 
           {provider === "gmail" ? (
             <>
-              <p className="help-text">Gmail 会在系统浏览器中完成 OAuth 授权。请填入你在 Google Cloud Console 创建的 Desktop OAuth Client ID；应用不会接收 Google 密码。</p>
+              <p className="help-text">Gmail 会在系统浏览器中完成 OAuth 授权。请填入 Desktop OAuth Client 的 ID 和 Secret；应用不会接收 Google 账户密码。Client Secret 仅保存在系统钥匙串中，不写入 SQLite。</p>
               <label>
                 Google OAuth Client ID
                 <input value={clientId} onChange={(event) => setClientId(event.target.value)} placeholder="1234567890-…apps.googleusercontent.com" disabled={busy} />
+              </label>
+              <label>
+                Google OAuth Client Secret
+                <input type="password" autoComplete="off" value={clientSecret} onChange={(event) => setClientSecret(event.target.value)} disabled={busy} />
               </label>
             </>
           ) : (

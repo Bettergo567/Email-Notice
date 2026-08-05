@@ -80,9 +80,10 @@ fn accounts_add_password(
 fn accounts_begin_gmail_oauth(
     state: State<'_, AppState>,
     client_id: String,
+    client_secret: String,
     preview_mode: PreviewMode,
 ) -> AppResult<GmailOAuthStart> {
-    let (start, pending) = begin_google_oauth(client_id, preview_mode)?;
+    let (start, pending) = begin_google_oauth(client_id, client_secret, preview_mode)?;
     let service = state.service.clone();
     let supervisor = state.supervisor.clone();
     std::thread::spawn(move || {

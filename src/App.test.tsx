@@ -118,10 +118,12 @@ describe("App", () => {
 
     await user.click(await screen.findByRole("button", { name: "添加第一个邮箱" }));
     await user.type(screen.getByLabelText("Google OAuth Client ID"), "desktop-client.apps.googleusercontent.com");
+    await user.type(screen.getByLabelText("Google OAuth Client Secret"), "desktop-client-secret");
     await user.click(screen.getByRole("button", { name: "在浏览器中继续" }));
 
     await waitFor(() => expect(api.beginGmailOAuth).toHaveBeenCalledWith(
       "desktop-client.apps.googleusercontent.com",
+      "desktop-client-secret",
       "sender_and_subject",
     ));
     expect(api.openExternal).toHaveBeenCalledWith("https://accounts.example.test/authorize");
@@ -135,6 +137,7 @@ describe("App", () => {
 
     await user.click(await screen.findByRole("button", { name: "添加第一个邮箱" }));
     await user.type(screen.getByLabelText("Google OAuth Client ID"), "desktop-client.apps.googleusercontent.com");
+    await user.type(screen.getByLabelText("Google OAuth Client Secret"), "desktop-client-secret");
     await user.click(screen.getByRole("button", { name: "在浏览器中继续" }));
     await waitFor(() => expect(listeners.oauthFinished).toBeTypeOf("function"));
 
