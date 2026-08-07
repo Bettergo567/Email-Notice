@@ -1,5 +1,19 @@
 use thiserror::Error;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OAuthRefreshErrorKind {
+    Network,
+    TemporarilyUnavailable,
+    ReauthorizationRequired,
+    InvalidResponse,
+}
+
+impl OAuthRefreshErrorKind {
+    pub fn is_retryable(self) -> bool {
+        !matches!(self, Self::ReauthorizationRequired)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("无效输入：{0}")]
@@ -14,6 +28,11 @@ pub enum AppError {
     Mail(String),
     #[error("OAuth 授权失败：{0}")]
     OAuth(String),
+    #[error("Google token 刷新失败：{detail}")]
+    OAuthRefresh {
+        kind: OAuthRefreshErrorKind,
+        detail: String,
+    },
     #[error("系统错误：{0}")]
     System(String),
 }

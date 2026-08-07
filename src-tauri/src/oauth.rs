@@ -10,7 +10,7 @@ use url::form_urlencoded;
 use uuid::Uuid;
 
 use crate::domain::{unix_timestamp, PreviewMode, Socks5Proxy};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, OAuthRefreshErrorKind};
 
 const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -139,9 +139,20 @@ pub fn refresh_access_token(
     tokens: &GoogleTokens,
     socks5_proxy: Option<&Socks5Proxy>,
 ) -> AppResult<GoogleTokens> {
-    let client = http_client(socks5_proxy)?;
+    refresh_access_token_at(tokens, socks5_proxy, GOOGLE_TOKEN_URL)
+}
+
+fn refresh_access_token_at(
+    tokens: &GoogleTokens,
+    socks5_proxy: Option<&Socks5Proxy>,
+    token_url: &str,
+) -> AppResult<GoogleTokens> {
+    let client = http_client(socks5_proxy).map_err(|error| AppError::OAuthRefresh {
+        kind: OAuthRefreshErrorKind::Network,
+        detail: format!("无法创建 Google token 网络客户端：{error}"),
+    })?;
     let response = client
-        .post(GOOGLE_TOKEN_URL)
+        .post(token_url)
         .form(&[
             ("client_id", tokens.client_id.as_str()),
             ("client_secret", tokens.client_secret.as_str()),
@@ -149,10 +160,14 @@ pub fn refresh_access_token(
             ("grant_type", "refresh_token"),
         ])
         .send()
-        .map_err(|error| AppError::OAuth(format!("刷新 Google token 失败：{error}")))?;
-    let response: TokenResponse = ensure_google_success(response, "Google 拒绝刷新 token")?
-        .json()
-        .map_err(|error| AppError::OAuth(format!("无法读取 Google token 响应：{error}")))?;
+        .map_err(|error| refresh_network_error(error, socks5_proxy))?;
+    let response: TokenResponse =
+        ensure_google_refresh_success(response)?
+            .json()
+            .map_err(|error| AppError::OAuthRefresh {
+                kind: OAuthRefreshErrorKind::InvalidResponse,
+                detail: format!("Google token 服务返回了无法识别的响应：{error}"),
+            })?;
     Ok(GoogleTokens {
         client_id: tokens.client_id.clone(),
         client_secret: tokens.client_secret.clone(),
@@ -162,6 +177,25 @@ pub fn refresh_access_token(
             .unwrap_or_else(|| tokens.refresh_token.clone()),
         expires_at: expiry(response.expires_in),
     })
+}
+
+fn refresh_network_error(error: reqwest::Error, socks5_proxy: Option<&Socks5Proxy>) -> AppError {
+    let reason = if error.is_timeout() {
+        "请求超时".to_string()
+    } else if let Some(proxy) = socks5_proxy {
+        format!(
+            "无法通过 SOCKS5 代理 {}:{} 连接 Google token 服务",
+            proxy.host, proxy.port
+        )
+    } else if error.is_connect() {
+        "无法直连 Google token 服务".to_string()
+    } else {
+        "Google token 网络请求失败".to_string()
+    };
+    AppError::OAuthRefresh {
+        kind: OAuthRefreshErrorKind::Network,
+        detail: format!("{reason}：{}", error.without_url()),
+    }
 }
 
 fn exchange_code(
@@ -346,6 +380,41 @@ fn ensure_google_success(
     )))
 }
 
+fn ensure_google_refresh_success(
+    response: reqwest::blocking::Response,
+) -> AppResult<reqwest::blocking::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    let google_error = serde_json::from_str::<GoogleErrorResponse>(&body).ok();
+    let code = google_error
+        .as_ref()
+        .and_then(|error| error.error.as_deref());
+    let suffix = code.map(|code| format!("，{code}")).unwrap_or_default();
+    let temporarily_unavailable = status.is_server_error()
+        || status.as_u16() == 408
+        || status.as_u16() == 429
+        || matches!(code, Some("temporarily_unavailable" | "server_error"));
+    let kind = if temporarily_unavailable {
+        OAuthRefreshErrorKind::TemporarilyUnavailable
+    } else {
+        OAuthRefreshErrorKind::ReauthorizationRequired
+    };
+    let summary = if temporarily_unavailable {
+        "Google token 服务暂时不可用"
+    } else {
+        "Google 拒绝刷新 token"
+    };
+
+    Err(AppError::OAuthRefresh {
+        kind,
+        detail: format!("{summary}（HTTP {}{suffix}）", status.as_u16()),
+    })
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -372,6 +441,62 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    fn expired_tokens() -> GoogleTokens {
+        GoogleTokens {
+            client_id: "desktop-client.apps.googleusercontent.com".into(),
+            client_secret: "desktop-client-secret".into(),
+            access_token: "expired-access-token".into(),
+            refresh_token: "durable-refresh-token".into(),
+            expires_at: unix_timestamp() - 1,
+        }
+    }
+
+    fn expect_refresh_error(result: AppResult<GoogleTokens>) -> AppError {
+        match result {
+            Ok(_) => panic!("expected Google token refresh to fail"),
+            Err(error) => error,
+        }
+    }
+
+    fn token_server(response: String) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let count = stream.read(&mut buffer).unwrap();
+                assert!(
+                    count > 0,
+                    "token request ended before its body was complete"
+                );
+                request.extend_from_slice(&buffer[..count]);
+                let text = String::from_utf8_lossy(&request);
+                let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or_default();
+                if body.len() >= content_length {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, server)
+    }
 
     #[test]
     fn oauth_url_uses_pkce_loopback_and_does_not_expose_client_secret() {
@@ -452,6 +577,105 @@ mod tests {
             .unwrap();
         assert_eq!(response.text().unwrap(), "ok");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn refreshes_an_expired_access_token_and_keeps_the_refresh_token() {
+        let body = r#"{"access_token":"new-access-token","expires_in":3600,"token_type":"Bearer"}"#;
+        let (url, server) = token_server(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+
+        let refreshed = refresh_access_token_at(&expired_tokens(), None, &url).unwrap();
+        let request = server.join().unwrap();
+
+        assert_eq!(refreshed.access_token, "new-access-token");
+        assert_eq!(refreshed.refresh_token, "durable-refresh-token");
+        assert!(refreshed.expires_at > unix_timestamp() + 3500);
+        assert!(request.starts_with("POST /token HTTP/1.1"));
+        assert!(request.contains("grant_type=refresh_token"));
+        assert!(request.contains("refresh_token=durable-refresh-token"));
+    }
+
+    #[test]
+    fn classifies_invalid_grant_as_reauthorization_required() {
+        let body = r#"{"error":"invalid_grant","error_description":"Token has expired"}"#;
+        let response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (url, server) = token_server(response);
+
+        let error = expect_refresh_error(refresh_access_token_at(&expired_tokens(), None, &url));
+        server.join().unwrap();
+
+        assert!(matches!(
+            error,
+            AppError::OAuthRefresh {
+                kind: OAuthRefreshErrorKind::ReauthorizationRequired,
+                ref detail,
+            } if detail.contains("HTTP 400") && detail.contains("invalid_grant")
+        ));
+    }
+
+    #[test]
+    fn classifies_google_server_errors_as_retryable() {
+        let body = r#"{"error":"temporarily_unavailable"}"#;
+        let response = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (url, server) = token_server(response);
+
+        let error = expect_refresh_error(refresh_access_token_at(&expired_tokens(), None, &url));
+        server.join().unwrap();
+
+        assert!(matches!(
+            error,
+            AppError::OAuthRefresh {
+                kind: OAuthRefreshErrorKind::TemporarilyUnavailable,
+                ref detail,
+            } if detail.contains("HTTP 503")
+        ));
+    }
+
+    #[test]
+    fn classifies_an_unreachable_token_endpoint_as_a_network_error() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        drop(listener);
+
+        let error = expect_refresh_error(refresh_access_token_at(&expired_tokens(), None, &url));
+
+        assert!(matches!(
+            error,
+            AppError::OAuthRefresh {
+                kind: OAuthRefreshErrorKind::Network,
+                ref detail,
+            } if detail.contains("无法直连 Google token 服务")
+        ));
+    }
+
+    #[test]
+    fn classifies_a_malformed_success_response_as_retryable() {
+        let body = "not-json";
+        let (url, server) = token_server(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+
+        let error = expect_refresh_error(refresh_access_token_at(&expired_tokens(), None, &url));
+        server.join().unwrap();
+
+        assert!(matches!(
+            error,
+            AppError::OAuthRefresh {
+                kind: OAuthRefreshErrorKind::InvalidResponse,
+                ref detail,
+            } if detail.contains("无法识别的响应")
+        ));
+        assert!(OAuthRefreshErrorKind::InvalidResponse.is_retryable());
     }
 
     #[test]

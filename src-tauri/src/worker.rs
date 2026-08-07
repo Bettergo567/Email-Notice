@@ -7,7 +7,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::domain::{AccountStatus, Provider};
-use crate::error::AppError;
+use crate::error::{AppError, OAuthRefreshErrorKind};
 use crate::providers::{MailboxClient, WaitResult};
 use crate::service::AccountService;
 
@@ -124,25 +124,42 @@ fn run_worker(
         service.set_status(account_id, AccountStatus::Reconnecting, None);
         let credential = match service.resolve_credential(&account) {
             Ok(credential) => credential,
-            Err(error)
-                if account.provider == Provider::Gmail && !needs_gmail_reauthorization(&error) =>
-            {
+            Err(AppError::OAuthRefresh { kind, detail }) if kind.is_retryable() => {
                 service.set_status(
                     account_id,
                     AccountStatus::Reconnecting,
-                    Some("无法通过当前网络刷新 Google token，正在重试".into()),
+                    Some(format!("{detail}，正在重试")),
                 );
                 wait_or_stop(&stop, backoff);
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 continue;
             }
+            Err(error)
+                if account.provider == Provider::Gmail && needs_gmail_reauthorization(&error) =>
+            {
+                service.set_status(
+                    account_id,
+                    AccountStatus::NeedsReauth,
+                    Some(gmail_reauthorization_detail(&error)),
+                );
+                wait_or_stop(&stop, Duration::from_secs(30));
+                continue;
+            }
+            Err(error) if account.provider == Provider::Gmail => {
+                service.set_status(
+                    account_id,
+                    AccountStatus::Error,
+                    Some(format!("Gmail 本地配置或凭证处理失败：{error}")),
+                );
+                wait_or_stop(&stop, Duration::from_secs(30));
+                continue;
+            }
             Err(_) => {
-                let status = if account.provider == Provider::Gmail {
-                    AccountStatus::NeedsReauth
-                } else {
-                    AccountStatus::NeedsCredentials
-                };
-                service.set_status(account_id, status, Some("请更新授权凭证".into()));
+                service.set_status(
+                    account_id,
+                    AccountStatus::NeedsCredentials,
+                    Some("请更新授权凭证".into()),
+                );
                 wait_or_stop(&stop, Duration::from_secs(30));
                 continue;
             }
@@ -223,17 +240,20 @@ fn is_authentication_failure(error: &AppError) -> bool {
 }
 
 fn needs_gmail_reauthorization(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Credential(_)
+            | AppError::OAuthRefresh {
+                kind: OAuthRefreshErrorKind::ReauthorizationRequired,
+                ..
+            }
+    )
+}
+
+fn gmail_reauthorization_detail(error: &AppError) -> String {
     match error {
-        AppError::Credential(_) => true,
-        AppError::OAuth(message) => [
-            "invalid_grant",
-            "invalid_client",
-            "invalid_request",
-            "unauthorized_client",
-        ]
-        .iter()
-        .any(|needle| message.to_ascii_lowercase().contains(needle)),
-        _ => false,
+        AppError::OAuthRefresh { detail, .. } => format!("{detail}，请重新登录"),
+        _ => "Google 授权凭证不可用，请重新登录".into(),
     }
 }
 
@@ -254,7 +274,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{is_authentication_failure, needs_gmail_reauthorization, wait_or_stop};
-    use crate::error::AppError;
+    use crate::error::{AppError, OAuthRefreshErrorKind};
 
     #[test]
     fn stopped_worker_does_not_wait_for_full_interval() {
@@ -279,11 +299,13 @@ mod tests {
         assert!(needs_gmail_reauthorization(&AppError::Credential(
             "钥匙串中没有 token".into()
         )));
-        assert!(needs_gmail_reauthorization(&AppError::OAuth(
-            "Google 拒绝刷新 token（HTTP 400）：invalid_grant".into()
-        )));
-        assert!(!needs_gmail_reauthorization(&AppError::OAuth(
-            "刷新 Google token 失败：error sending request".into()
-        )));
+        assert!(needs_gmail_reauthorization(&AppError::OAuthRefresh {
+            kind: OAuthRefreshErrorKind::ReauthorizationRequired,
+            detail: "Google 拒绝刷新 token（HTTP 400，invalid_grant）".into(),
+        }));
+        assert!(!needs_gmail_reauthorization(&AppError::OAuthRefresh {
+            kind: OAuthRefreshErrorKind::Network,
+            detail: "无法直连 Google token 服务".into(),
+        }));
     }
 }
