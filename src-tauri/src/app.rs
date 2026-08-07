@@ -136,6 +136,18 @@ fn accounts_remove(state: State<'_, AppState>, account_id: uuid::Uuid) -> AppRes
 }
 
 #[tauri::command]
+fn accounts_reconnect(state: State<'_, AppState>, account_id: uuid::Uuid) -> AppResult<()> {
+    let account = state.service.get_account(account_id)?;
+    if !account.enabled {
+        return Err(crate::error::AppError::Validation(
+            "请先启用该邮箱监听".into(),
+        ));
+    }
+    state.supervisor.restart(account_id);
+    Ok(())
+}
+
+#[tauri::command]
 fn settings_set_pause_until(state: State<'_, AppState>, timestamp: Option<i64>) -> AppResult<()> {
     state.service.set_pause_until(timestamp)
 }
@@ -176,6 +188,7 @@ pub fn run() {
             accounts_set_enabled,
             accounts_update_preview,
             accounts_remove,
+            accounts_reconnect,
             settings_set_pause_until,
             settings_get_pause_until,
             settings_set_gmail_socks5_proxy,

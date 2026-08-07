@@ -42,6 +42,7 @@ function makeApi(initialAccounts: AccountView[] = [account]) {
     setEnabled: vi.fn().mockImplementation(async (id, enabled) => ({ ...account, id, enabled })),
     updatePreview: vi.fn().mockImplementation(async (id, previewMode) => ({ ...account, id, previewMode })),
     removeAccount: vi.fn().mockResolvedValue(undefined),
+    reconnectAccount: vi.fn().mockResolvedValue(undefined),
     getPauseUntil: vi.fn().mockResolvedValue(undefined),
     pauseUntil: vi.fn().mockResolvedValue(undefined),
     getGmailSocks5Proxy: vi.fn().mockResolvedValue(undefined),
@@ -154,6 +155,25 @@ describe("App", () => {
     await user.click(screen.getByRole("button", { name: "保存并重连 Gmail" }));
 
     await waitFor(() => expect(api.setGmailSocks5Proxy).toHaveBeenCalledWith(undefined));
+  });
+
+  it("restarts a reconnecting Gmail account without resaving network settings", async () => {
+    const gmail: AccountView = {
+      ...account,
+      id: "gmail-account",
+      provider: "gmail",
+      email: "notice@gmail.com",
+      status: "reconnecting",
+      statusDetail: "无法连接 SOCKS5 代理；将在 30 秒后重试",
+    };
+    const user = userEvent.setup();
+    const { api } = makeApi([gmail]);
+    render(<App api={api} notify={vi.fn().mockResolvedValue(undefined)} />);
+
+    await user.click(await screen.findByRole("button", { name: "立即重连" }));
+
+    await waitFor(() => expect(api.reconnectAccount).toHaveBeenCalledWith("gmail-account"));
+    expect(screen.getByText("正在初始化")).toBeInTheDocument();
   });
 
   it("uses an in-app confirmation dialog before removing an account", async () => {

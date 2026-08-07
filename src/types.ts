@@ -63,6 +63,7 @@ export interface EmailNoticeApi {
   setEnabled(accountId: string, enabled: boolean): Promise<AccountView>;
   updatePreview(accountId: string, previewMode: PreviewMode): Promise<AccountView>;
   removeAccount(accountId: string): Promise<void>;
+  reconnectAccount(accountId: string): Promise<void>;
   getPauseUntil(): Promise<number | undefined>;
   pauseUntil(timestamp?: number): Promise<void>;
   getGmailSocks5Proxy(): Promise<Socks5Proxy | undefined>;

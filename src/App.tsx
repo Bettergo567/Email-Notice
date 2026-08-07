@@ -133,6 +133,22 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
     }
   }
 
+  async function reconnectAccount(account: AccountView) {
+    setAccounts((current) => current.map((item) =>
+      item.id === account.id
+        ? { ...item, status: "initializing", statusDetail: undefined }
+        : item,
+    ));
+    try {
+      await api.reconnectAccount(account.id);
+    } catch (reason) {
+      setAccounts((current) => current.map((item) =>
+        item.id === account.id ? account : item,
+      ));
+      setError(reason instanceof Error ? reason.message : "无法重连邮箱");
+    }
+  }
+
   function requestRemoveAccount(account: AccountView) {
     setRemovalError(undefined);
     setAccountPendingRemoval(account);
@@ -228,6 +244,9 @@ export default function App({ api = tauriApi, notify = showNewMailNotification }
                 />
                 <span>{account.enabled ? "已启用" : "已停用"}</span>
               </label>
+              {account.provider === "gmail" && account.enabled && (account.status === "reconnecting" || account.status === "error") ? (
+                <button className="text-button" type="button" onClick={() => void reconnectAccount(account)}>立即重连</button>
+              ) : null}
               <button className="text-button" type="button" onClick={() => void api.openExternal(providerWebmail(account.provider))}>打开网页邮箱</button>
               <button className="text-button danger" type="button" onClick={() => requestRemoveAccount(account)}>移除</button>
             </div>

@@ -1,13 +1,15 @@
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use rustls_connector::{RustlsConnector, TlsStream};
-use socks::{Socks5Stream, TargetAddr};
 
 use crate::domain::{Account, MailboxSnapshot, Provider, RemoteMessage, Socks5Proxy};
 use crate::error::AppError;
 use crate::error::AppResult;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub enum MailCredential {
     Password(String),
@@ -135,7 +137,12 @@ fn open_session(
     let config = imap_config(account.provider);
     let tcp = connect_tcp(&config, socks5_proxy)?;
     let tls = RustlsConnector::new_with_native_certs().map_err(mail_error)?;
-    let stream = tls.connect(config.host, tcp).map_err(mail_error)?;
+    let stream = tls.connect(config.host, tcp).map_err(|error| {
+        AppError::Mail(format!(
+            "与 {}:{} 的 TLS 握手失败：{error}",
+            config.host, config.port
+        ))
+    })?;
     let mut client = imap::Client::new(TimeoutTlsStream(stream));
     client.read_greeting().map_err(mail_error)?;
     match credential {
@@ -156,13 +163,137 @@ fn open_session(
 
 fn connect_tcp(config: &ImapConfig, socks5_proxy: Option<&Socks5Proxy>) -> AppResult<TcpStream> {
     match socks5_proxy {
-        Some(proxy) => Socks5Stream::connect(
-            (proxy.host.as_str(), proxy.port),
-            TargetAddr::Domain(config.host.into(), config.port),
-        )
-        .map(Socks5Stream::into_inner)
-        .map_err(mail_error),
-        None => TcpStream::connect((config.host, config.port)).map_err(mail_error),
+        Some(proxy) => connect_through_socks5(proxy, config),
+        None => {
+            let stream = connect_with_timeout(config.host, config.port).map_err(|error| {
+                AppError::Mail(format!("无法直连 {}:{}：{error}", config.host, config.port))
+            })?;
+            configure_stream(&stream)?;
+            Ok(stream)
+        }
+    }
+}
+
+fn connect_through_socks5(proxy: &Socks5Proxy, config: &ImapConfig) -> AppResult<TcpStream> {
+    let mut stream = connect_with_timeout(&proxy.host, proxy.port).map_err(|error| {
+        AppError::Mail(format!(
+            "无法连接 SOCKS5 代理 {}:{}：{error}",
+            proxy.host, proxy.port
+        ))
+    })?;
+    configure_stream(&stream)?;
+
+    stream
+        .write_all(&[5, 1, 0])
+        .map_err(|error| socks5_error(proxy, "发送握手", error))?;
+    let mut greeting = [0_u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .map_err(|error| socks5_error(proxy, "读取握手", error))?;
+    if greeting != [5, 0] {
+        return Err(AppError::Mail(format!(
+            "SOCKS5 代理 {}:{} 不支持无密码连接",
+            proxy.host, proxy.port
+        )));
+    }
+
+    let host = config.host.as_bytes();
+    let host_length =
+        u8::try_from(host.len()).map_err(|_| AppError::Mail("IMAP 服务器主机名过长".into()))?;
+    let mut request = Vec::with_capacity(host.len() + 7);
+    request.extend_from_slice(&[5, 1, 0, 3, host_length]);
+    request.extend_from_slice(host);
+    request.extend_from_slice(&config.port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|error| socks5_error(proxy, "发送连接请求", error))?;
+
+    let mut response = [0_u8; 4];
+    stream
+        .read_exact(&mut response)
+        .map_err(|error| socks5_error(proxy, "读取连接响应", error))?;
+    if response[0] != 5 || response[2] != 0 {
+        return Err(AppError::Mail(format!(
+            "SOCKS5 代理 {}:{} 返回了无效响应",
+            proxy.host, proxy.port
+        )));
+    }
+    if response[1] != 0 {
+        return Err(AppError::Mail(format!(
+            "SOCKS5 代理 {}:{} 无法连接 {}:{}：{}",
+            proxy.host,
+            proxy.port,
+            config.host,
+            config.port,
+            socks5_status(response[1])
+        )));
+    }
+    discard_socks5_bound_address(&mut stream, response[3])
+        .map_err(|error| socks5_error(proxy, "读取绑定地址", error))?;
+    Ok(stream)
+}
+
+fn connect_with_timeout(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let addresses = (host, port).to_socket_addrs()?;
+    let mut last_error = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "未解析到可用地址")))
+}
+
+fn configure_stream(stream: &TcpStream) -> AppResult<()> {
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| AppError::Mail(format!("无法设置 IMAP 读取超时：{error}")))?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|error| AppError::Mail(format!("无法设置 IMAP 写入超时：{error}")))?;
+    Ok(())
+}
+
+fn discard_socks5_bound_address(stream: &mut TcpStream, address_type: u8) -> std::io::Result<()> {
+    let address_length = match address_type {
+        1 => 4,
+        3 => {
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length)?;
+            usize::from(length[0])
+        }
+        4 => 16,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "不支持的 SOCKS5 地址类型",
+            ))
+        }
+    };
+    let mut remainder = vec![0_u8; address_length + 2];
+    stream.read_exact(&mut remainder)
+}
+
+fn socks5_error(proxy: &Socks5Proxy, action: &str, error: std::io::Error) -> AppError {
+    AppError::Mail(format!(
+        "SOCKS5 代理 {}:{} {action}失败：{error}",
+        proxy.host, proxy.port
+    ))
+}
+
+fn socks5_status(status: u8) -> &'static str {
+    match status {
+        1 => "代理服务器内部错误",
+        2 => "代理规则拒绝连接",
+        3 => "网络不可达",
+        4 => "主机不可达",
+        5 => "目标拒绝连接",
+        6 => "连接超时",
+        7 => "代理不支持该命令",
+        8 => "代理不支持该地址类型",
+        _ => "未知错误",
     }
 }
 
@@ -285,6 +416,7 @@ mod tests {
 
     use super::{
         connect_tcp, imap_config, parse_headers, ImapConfig, Provider, Socks5Proxy, XOAuth2,
+        IO_TIMEOUT,
     };
 
     #[test]
@@ -358,7 +490,45 @@ mod tests {
             Some(&proxy),
         )
         .unwrap();
+        assert_eq!(stream.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        assert_eq!(stream.write_timeout().unwrap(), Some(IO_TIMEOUT));
         drop(stream);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reports_a_socks5_target_refusal_with_proxy_context() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = Socks5Proxy {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut greeting = [0_u8; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[5, 0]).unwrap();
+
+            let mut request = [0_u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            let mut length = [0_u8; 1];
+            stream.read_exact(&mut length).unwrap();
+            let mut remainder = vec![0_u8; usize::from(length[0]) + 2];
+            stream.read_exact(&mut remainder).unwrap();
+            stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+
+        let error = connect_tcp(
+            &ImapConfig {
+                host: "imap.gmail.com",
+                port: 993,
+            },
+            Some(&proxy),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("SOCKS5 代理 127.0.0.1"));
+        assert!(error.to_string().contains("目标拒绝连接"));
         server.join().unwrap();
     }
 }

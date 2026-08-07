@@ -1,10 +1,12 @@
-# Diagnosing Google Token Refresh Failures
+# Diagnosing Google Token and IMAP Reconnection Failures
 
 ## What Happened
 
 The Gmail monitor worked at first, but after running for a while it changed to a reconnecting state. The message always blamed the current network, even when the real failure could have been an expired Google authorization, a SOCKS5 proxy failure, a temporary Google server error, or an invalid response.
 
 This delay is expected: an OAuth access token is a short-lived credential. The application can use the original token until it approaches its expiration time. Only then does the backend, which is the Rust code under `src-tauri/src`, execute the refresh request and expose a refresh-specific bug.
+
+A second symptom appeared in the IMAP path: Gmail could remain in `Reconnecting`, while opening Gmail network settings and saving the unchanged values made it monitor again. Saving worked because it replaced the account worker and reset a connection retry delay that could previously grow to five minutes. The old worker could also finish a slow operation after replacement and publish a stale reconnecting status.
 
 ## Key Idea
 
@@ -16,6 +18,8 @@ OAuth 2.0, commonly described as Open Authorization 2.0, is an authorization pro
 A retryable failure and a permanent failure must lead to different application states. A timeout, broken proxy, HTTP 503 response, or malformed temporary response should be retried. An `invalid_grant` response means the saved authorization is no longer accepted and the user must sign in again.
 
 The old implementation guessed the category by searching error text for a few words. The fixed implementation uses `OAuthRefreshErrorKind`, a Rust enum. An enum is a type that permits only a defined set of named cases. This prevents an unrelated storage or parsing error from silently being labelled as a network problem.
+
+Connection recovery also needs bounded operations and bounded retries. A TCP connection now has a 10-second connection timeout, normal socket reading and writing have 20-second timeouts, and IMAP connection retries wait at most 30 seconds. A worker registration acts like a generation identifier: only the worker currently stored for an account may publish status events.
 
 ## Commands Used
 
@@ -57,8 +61,8 @@ With both options, the backend library tests run:
 
 ```console
 $ cargo test --no-default-features --lib
-running 30 tests
-test result: ok. 30 passed; 0 failed
+running 33 tests
+test result: ok. 33 passed; 0 failed
 ```
 
 `--no-default-features` changes which optional integrations are compiled. `--lib` changes which project target is tested. A common mistake is treating this as proof that the complete desktop application was linked; it verifies the shared backend logic, not the host's missing desktop libraries.
@@ -70,8 +74,8 @@ NPM is the Node Package Manager. The root `package.json` file defines reusable s
 ```console
 $ npm run test:all
 Test Files  1 passed (1)
-Tests  12 passed (12)
-test result: ok. 30 passed; 0 failed
+Tests  13 passed (13)
+test result: ok. 33 passed; 0 failed
 ```
 
 There are no command-line flags in this command. Successful output must include both the frontend result and the Rust result; reading only the first `passed` line can hide a later failure.
@@ -118,9 +122,21 @@ The worker is the long-running backend loop for one email account. Retryable ref
 
 An authorization failure changes the account to `NeedsReauth`. An unrelated local configuration failure changes it to `Error`. The interface receives a safe detail such as the HTTP status or configured SOCKS5 endpoint.
 
+IMAP failures use a separate retry delay from token failures. The IMAP delay is capped at 30 seconds and the status includes both a sanitized reason and the next retry time. Status writes check the worker registry while holding its lock, so a replaced worker cannot overwrite the new worker's state.
+
+### `src-tauri/src/providers.rs`
+
+This file implements the IMAP connection. TCP means Transmission Control Protocol, the reliable network connection beneath TLS and IMAP. TLS means Transport Layer Security, which encrypts the connection.
+
+The direct and SOCKS5 paths now use explicit timeouts. The SOCKS5 handshake is implemented on top of the already time-bounded TCP stream, so connecting to the local proxy, negotiating the target hostname, performing TLS, and reading IMAP data cannot wait indefinitely. Errors add the failing stage without including credentials.
+
+### `src/App.tsx`, `src/lib/api.ts`, and `src-tauri/src/app.rs`
+
+The React frontend is the interface rendered in the desktop window. An API command is the named operation it invokes in the Rust backend. Reconnecting Gmail cards now provide an `Immediately reconnect` action that calls a dedicated backend command. It replaces the worker without rewriting network settings.
+
 ### `docs/manual-acceptance.md`
 
-Automated tests use fake services, so the manual checklist now includes a 70-minute Gmail run. That duration crosses the normal access-token lifetime and exercises the real Google, proxy, keychain, and IMAP integration.
+Automated tests use fake services, so the manual checklist includes a 70-minute Gmail run. That duration crosses the normal access-token lifetime and exercises the real Google, proxy, keychain, and IMAP integration. It also checks automatic recovery within 30 seconds and the separate immediate-reconnect action.
 
 In real projects, teams use both layers: deterministic CI tests for every commit and a smaller manual or staging test against the real provider before release.
 
@@ -128,11 +144,13 @@ In real projects, teams use both layers: deterministic CI tests for every commit
 
 ### Symptom
 
-After a longer run, Gmail displayed a reconnect message that always claimed the current network could not refresh the Google token.
+After a longer run, Gmail displayed a reconnect message that always claimed the current network could not refresh the Google token. In another case, an IMAP connection failure remained visible until the user resaved unchanged Gmail network settings.
 
 ### Root Cause
 
-The access-token expiration correctly activated the refresh path. The defect was that the worker discarded the original error and treated nearly every error not containing one of four strings as a network failure. Existing tests checked only a SOCKS5 handshake and a few strings; they did not execute a complete refresh request and response.
+The access-token expiration correctly activated the refresh path. The first defect was that the worker discarded the original error and treated nearly every error not containing one of four strings as a network failure. Existing tests checked only a SOCKS5 handshake and a few strings; they did not execute a complete refresh request and response.
+
+The IMAP worker also discarded connection details, allowed retry delay to grow to five minutes, and had no independent reconnect action. Its TCP and SOCKS5 operations did not apply explicit timeouts. Replacing a worker did not stop an old in-flight operation from publishing one last stale status.
 
 ### Investigation Path
 
@@ -142,15 +160,20 @@ The access-token expiration correctly activated the refresh path. The defect was
 4. Review tests and identify the missing end-to-end refresh cases.
 5. Replace string guessing with structured error kinds.
 6. Add local token-server tests and run the complete project test script.
+7. Trace the network-settings save command and confirm that its successful side effect was worker replacement.
+8. Add bounded TCP and SOCKS5 operations, cap IMAP retry delay, and guard status events by current worker registration.
+9. Add an explicit reconnect command and interface action.
 
 ### Fix
 
-The refresh layer now owns refresh-error classification. The worker consumes that classification and selects the correct state. User-visible details contain diagnostic categories, proxy host and port, HTTP status, and Google error code, but never request form fields or token values.
+The refresh layer owns refresh-error classification. The worker consumes that classification and selects the correct state. User-visible details contain diagnostic categories, proxy host and port, HTTP status, and Google error code, but never request form fields or token values.
+
+The IMAP layer now bounds connection and input/output operations, preserves sanitized failure stages, retries within 30 seconds, and rejects status updates from replaced workers. Users can request an immediate reconnect without pretending to change the network configuration.
 
 ### Verification
 
-- Frontend: 12 tests passed.
-- Rust backend: 30 tests passed.
+- Frontend: 13 tests passed.
+- Rust backend: 33 tests passed.
 - TypeScript and Vite production build passed.
 - Rust formatting and Clippy lint checks passed with warnings treated as errors.
 - Full desktop target checking could not finish in this Linux environment because `pkg-config` and the DBus development package are absent.
@@ -164,6 +187,8 @@ The refresh layer now owns refresh-error classification. The worker consumes tha
 - Separate retryable failures from user-action failures.
 - Test success, rejection, temporary failure, malformed data, and no connection.
 - Verify direct and proxy routes independently.
+- Bound connection, read, and write operations with explicit timeouts.
+- Ensure a replaced background worker cannot publish stale state.
 - Run fake-service tests first, then a real-provider acceptance test.
 
 ## Common Mistakes
@@ -171,6 +196,8 @@ The refresh layer now owns refresh-error classification. The worker consumes tha
 - Do not print OAuth tokens, client secrets, passwords, or complete request forms.
 - Do not classify failures by translated display text.
 - Do not assume a working IMAP connection proves the Google HTTPS token endpoint is reachable.
+- Do not use a settings-save action as the only way to restart a background worker.
+- Do not let old and replacement workers publish status without a generation check.
 - Do not make a permanent authorization failure retry forever.
 - Do not derive `Debug` for a token container merely to make a test assertion convenient; a failed assertion could print the secrets.
 - Do not treat platform-independent tests as a substitute for a desktop build on the release operating system.

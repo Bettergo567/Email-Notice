@@ -46,6 +46,9 @@ export const tauriApi: EmailNoticeApi = {
   async removeAccount(accountId: string) {
     await invoke("accounts_remove", { accountId });
   },
+  async reconnectAccount(accountId: string) {
+    await invoke("accounts_reconnect", { accountId });
+  },
   async getPauseUntil() {
     const timestamp = await invoke<number | null>("settings_get_pause_until");
     return timestamp ?? undefined;
